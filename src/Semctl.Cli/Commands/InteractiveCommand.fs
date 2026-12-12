@@ -437,6 +437,12 @@ let private command (s: State) (args: string list) =
     | _ when List.contains "--watch" args ->
         refuse "--watch can't be used inside sm interactive; run it from the outer shell"
     | _ when dryRun && List.contains "--save" args -> refuse "--dry-run and --save can't be combined"
+    | _ when
+        dryRun
+        && args
+           |> List.exists (fun a -> a = "--save-to" || a.StartsWith("--save-to=") || a = "--execute")
+        ->
+        refuse "--dry-run can't be combined with --save-to or --execute"
     | _ ->
         let argv = s.Host.InsertModel args s.Input
 
@@ -495,7 +501,31 @@ let private run1 (s: State) (line: string) : Next =
         let json = s.Ctx.Json || List.contains "--json" rest || List.contains "-j" rest
         let force = List.contains "--force" rest
 
-        match word.ToLowerInvariant() with
+        let name = word.ToLowerInvariant()
+
+        let flags =
+            match name with
+            | "save"
+            | "exit"
+            | "quit"
+            | "q" -> Some [ "--json"; "-j"; "--force" ]
+            | "status"
+            | "pwd"
+            | "revert"
+            | "undo" -> Some [ "--json"; "-j" ]
+            | "help"
+            | "?"
+            | "history"
+            | "clear"
+            | "cls" -> Some []
+            | _ -> None
+
+        let unexpected =
+            flags
+            |> Option.bind (fun allowed -> rest |> List.tryFind (fun a -> not (List.contains a allowed)))
+
+        match name with
+        | _ when unexpected.IsSome -> Next.Continue(usageError s json $"{word}: unexpected '{unexpected.Value}'")
         | "help"
         | "?" ->
             s.Ctx.Out.WriteLine(builtinHelp)
@@ -566,8 +596,7 @@ let runSession
     (host: Host)
     (options: Options)
     (input: string)
-    (source: ModelSource)
-    (db: Microsoft.AnalysisServices.Tabular.Database)
+    (model: StagedModel)
     (lines: LineSource)
     : int =
     let s = {
@@ -575,7 +604,7 @@ let runSession
         Host = host
         Options = options
         Input = input
-        Model = StagedModel.create source db
+        Model = model
         Source = lines
         History = ResizeArray()
     }
@@ -589,7 +618,7 @@ let runSession
     | _ -> ()
 
     if options.Banner && lines.IsTerminal then
-        ctx.Out.WriteLine($"sm {version ()} interactive: {source.Path} ({ModelFormat.token source.Format})")
+        ctx.Out.WriteLine($"sm {version ()} interactive: {model.Source.Path} ({ModelFormat.token model.Source.Format})")
         ctx.Out.WriteLine("Commands run without the model; edits stage until `save`. `help` lists the rest.")
 
     // A failure of piped input in batch mode ends the run with its code; otherwise the run's code is 0.
@@ -652,9 +681,9 @@ let run (ctx: Ctx) (args: ParseResults<Args>) (input: TextReader option) (host: 
         UsageError
             "expected a model: sm interactive <model> (or make one the active connection with `sm connect <model>`)"
     | Some model ->
-        match Source.load ctx model with
+        match StagedModel.load ctx model with
         | Error e -> Failed e
-        | Ok(source, db) ->
+        | Ok staged ->
             let piped =
                 match input with
                 | Some _ -> true
@@ -673,6 +702,6 @@ let run (ctx: Ctx) (args: ParseResults<Args>) (input: TextReader option) (host: 
                 | None when piped -> readerSource ctx.In
                 | None -> consoleSource
 
-            match runSession ctx host options model source db lines with
+            match runSession ctx host options model staged lines with
             | 0 -> Done
             | code -> DoneWith code

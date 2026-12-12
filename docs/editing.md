@@ -556,6 +556,12 @@ model in memory and writes nothing; the prompt shows `*` while edits are staged.
 `--save-to <path>` write it elsewhere, `deploy` deploys it. Report files that a staged `rename` or `move` rewrites
 are staged too, so later renames and the [removal check](#removing-objects-remove) see them. Per command,
 `--dry-run` (or `--revert`) shows the edit without staging it, and `--save` stages it and saves the session.
+Combining a dry run with `--save`, `--save-to` or `--execute` is a usage error. The built-in `save` only
+writes in place and rejects unsupported arguments, including `--dry-run` and `--save-to`.
+
+If a managed model file has changed, appeared or disappeared since load or the last successful save,
+`save` refuses to overwrite the disk copy. The session keeps your staged edits. Even `--force` cannot
+bypass this check. Use `convert <path>` to keep a separate copy before reopening the model.
 
 | Session command | What it does |
 |---|---|

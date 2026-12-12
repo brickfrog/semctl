@@ -419,3 +419,11 @@ let write edits =
 /// Save the model and its report edits as one rollback unit.
 let saveBack (source: ModelSource) db edits =
     commit source.Path edits (fun journal -> ModelIO.saveBackWith (Some journal) source db)
+
+/// As saveBack, checking a session's disk baseline inside the same transaction.
+let saveBackChecked (source: ModelSource) version db edits =
+    commit source.Path edits (fun journal ->
+        let verify = ModelIO.guardVersion journal source version
+
+        ModelIO.saveBackWith (Some journal) source db
+        |> Result.map (fun saved -> saved, verify ()))

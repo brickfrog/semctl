@@ -46,6 +46,7 @@ type StagedModel = {
     mutable Db: Database
     /// The model as it was loaded or last saved.
     mutable Saved: Database
+    mutable Version: ModelIO.DiskVersion
     /// For each object renamed since the load or save: its current ref -> its ref then.
     mutable Origins: Map<ObjectRef, ObjectRef>
     /// The gated errors the model had when it was loaded (or last saved), keyed by their refs then.
@@ -83,7 +84,8 @@ let diskReportCheck (source: ModelSource) =
     ReportUsage.checkWith File.ReadAllBytes (reportsOf source)
 
 module StagedModel =
-    let create (source: ModelSource) (db: Database) = {
+    let private create (source: ModelSource) version (db: Database) = {
+        Version = version
         Source = source
         Db = db
         Saved = db
@@ -93,6 +95,18 @@ module StagedModel =
         Files = Map.empty
         History = []
     }
+
+    /// Load the session and its optimistic concurrency baseline together.
+    let load ctx model =
+        if XmlaAddress.isRemote model then
+            Source.load ctx model
+            |> Result.bind (fun (source, db) ->
+                ModelIO.version source |> Result.map (fun version -> create source version db))
+        else
+            ModelSource.resolve model
+            |> Result.bind (fun source ->
+                ModelIO.version source
+                |> Result.bind (fun version -> ModelIO.load source |> Result.map (create source version)))
 
     /// The gated errors present now that weren't when the model was loaded (or last saved).
     let introducedSinceLoad (m: StagedModel) =
@@ -230,8 +244,9 @@ module StagedModel =
         else
             let files = fileEdits m
 
-            Report.saveBack m.Source m.Db files
-            |> Result.map (fun saved ->
+            Report.saveBackChecked m.Source m.Version m.Db files
+            |> Result.map (fun (saved, version) ->
+                m.Version <- version
                 reset m
 
                 {

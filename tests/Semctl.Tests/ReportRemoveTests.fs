@@ -251,6 +251,75 @@ let tests =
             let forced, isError = result 2
             Expect.isFalse isError (forced.GetRawText())
 
+        testCase "MCP moves and renames the same visual reference in one batch" (fun () ->
+            let t, file = withReport ()
+            use _ = t
+            let move = box (dict [ "op", "move"; "measure", "[Total]"; "table", "Date" ])
+
+            let rename =
+                box (dict [ "op", "rename"; "object", "[Total]"; "newName", "Revenue" ])
+
+            let before = File.ReadAllBytes file
+
+            let rejected =
+                mcp [ t.Path; "--allow"; "metadata-write"; "--save" ] [
+                    1,
+                    "apply_changes",
+                    ops [ move; box (dict [ "op", "rename"; "object", "[Missing]"; "newName", "X" ]) ]
+                    2, "save_model", box (dict<string, obj> [])
+                ]
+
+            Expect.isTrue (snd (rejected 1)) "second operation failed"
+            Expect.equal (File.ReadAllBytes file) before "failed batch discarded the visual edit"
+            Expect.isTrue ((loadModel t.Path).Model.Tables.["Sales"].Measures.ContainsName "Total") "move discarded"
+
+            let result =
+                mcp [ t.Path; "--allow"; "metadata-write"; "--save" ] [
+                    1, "apply_changes", ops [ move; rename ]
+                    2, "save_model", box (dict<string, obj> [])
+                ]
+
+            for i in [ 1; 2 ] do
+                let response, failed = result i
+                Expect.isFalse failed (response.GetRawText())
+                Expect.equal (response.GetProperty("reportFiles").GetArrayLength()) 1 "visual file"
+
+            let text = File.ReadAllText file
+            Expect.stringContains text "\"Entity\": \"Date\" } }, \"Property\": \"Revenue\"" "entity and property"
+            Expect.isTrue ((loadModel t.Path).Model.Tables.["Date"].Measures.ContainsName "Revenue") "moved")
+
+        testCase "a chained MCP rename preserves the identity of a tagless measure with an existing error" (fun () ->
+            use t = new TempDir()
+            let path = t.Combine "broken.bim"
+            let db = sampleDatabase ()
+            db.Model.Tables.["Sales"].Measures.["Total"].Expression <- "QUACK(1)"
+            write path (Microsoft.AnalysisServices.Tabular.JsonSerializer.SerializeDatabase db)
+
+            let rename a b =
+                box (dict [ "op", "rename"; "object", a; "newName", b ])
+
+            let result =
+                mcp [ path; "--allow"; "metadata-write"; "--save" ] [
+                    1, "apply_changes", ops [ rename "[Total]" "Subtotal"; rename "[Subtotal]" "Revenue" ]
+                    2, "apply_changes", ops [ rename "[Revenue]" "Net Revenue" ]
+                    3, "save_model", box (dict<string, obj> [])
+                ]
+
+            let applied, failed = result 1
+            Expect.isFalse failed (applied.GetRawText())
+            Expect.equal (applied.GetProperty("summary").GetProperty("moved").GetInt32()) 1 "one move"
+
+            for field in [ "introducedErrors"; "resolvedErrors" ] do
+                Expect.equal (applied.GetProperty(field).GetArrayLength()) 0 field
+
+            Expect.equal (applied.GetProperty("errorsIntroducedSinceLoad").GetInt32()) 0 "gate"
+            let next, failed = result 2
+            Expect.isFalse failed (next.GetRawText())
+            Expect.equal (next.GetProperty("errorsIntroducedSinceLoad").GetInt32()) 0 "origin survives separate calls"
+            let saved, failed = result 3
+            Expect.isFalse failed (saved.GetRawText())
+            Expect.isTrue ((loadModel path).Model.Tables.["Sales"].Measures.ContainsName "Net Revenue") "saved")
+
         testCase "mcp rename rewrites the report: staged with the batch, written by save_model"
         <| fun () ->
             let t, file = withReport ()

@@ -219,6 +219,24 @@ let private renamedTo (known: (ObjectRef * ObjectRef) list) (r: ObjectRef) =
                 Some { r with Path = newTable :: rest }
             | _ -> None)
 
+/// Collapse an ordered edit log to the original-to-final mapping that compare expects.
+/// Follow children through intermediate table names as well as explicit field moves.
+let composeRenames (before: Database) (edits: (ObjectRef * ObjectRef) list) =
+    match edits with
+    | []
+    | [ _ ] -> edits
+    | _ ->
+        objects before
+        |> List.choose (fun entry ->
+            let current =
+                edits
+                |> List.fold (fun r edit -> renamedTo [ edit ] r |> Option.defaultValue r) entry.Ref
+
+            if current = entry.Ref then
+                None
+            else
+                Some(entry.Ref, current))
+
 /// Pair removed with added objects, in three passes:
 ///   1. known renames (and the very same reference under a new key, e.g. a relationship whose
 ///      table was renamed);

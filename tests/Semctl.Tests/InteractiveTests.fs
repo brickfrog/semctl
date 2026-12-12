@@ -260,6 +260,98 @@ let sessionTests =
                 Expect.equal r.Code ExitCode.usage (line + r.Err)
                 Expect.stringContains r.Err says line
 
+        testCase "invalid save flags and dry-run destinations never write" (fun () ->
+            use t = project ()
+            let copy = t.Combine "copy.bim"
+            let edit = "add measure:Sales/Staged -e 1"
+
+            for lines in
+                [
+                    [ edit; "save --dry-run" ]
+                    [ edit; $"save --save-to \"{copy}\"" ]
+                    [ edit; "save --froce" ]
+                    [ edit + $" --dry-run --save-to \"{copy}\"" ]
+                    [ edit + $" --revert --save-to \"{copy}\"" ]
+                    [ edit + " --dry-run --execute" ]
+                ] do
+                let r = session [ t.Path ] lines
+                Expect.equal r.Code ExitCode.usage r.Err
+                Expect.isFalse (measures t.Path |> List.contains "Staged") "source unchanged"
+                Expect.isFalse (File.Exists copy) "no copy")
+
+        testCase "stale model saves retain staged edits and the other writer's work" (fun () ->
+            use t = project ()
+            let bim = t.Combine "before.bim"
+            let converted = semctl [ "convert"; t.Path; bim ]
+            ok converted
+
+            let ctx: Ctx = {
+                In = TextReader.Null
+                Out = TextWriter.Null
+                Err = TextWriter.Null
+                Json = false
+                GetEnv = fun _ -> None
+                Connector = XmlaFakes.NoConnections()
+            }
+
+            let folder = t.Combine "te"
+            ok (semctl [ "convert"; bim; folder; "--format"; "database.json" ])
+
+            for path in [ bim; folder; t.Combine "Sales.SemanticModel" ] do
+                let staged =
+                    match Staging.StagedModel.load ctx path with
+                    | Ok m -> m
+                    | Error e -> failtest (SemctlError.message e)
+
+                let stage () =
+                    let copy = ModelIO.clone staged.Db
+                    let measure = copy.Model.Tables.["Sales"].Measures.["Total"]
+                    measure.Description <- measure.Description + " changed"
+                    let changes = Diff.compare Diff.Options.none staged.Db copy |> ChangeSet.ofDiff
+                    Staging.StagedModel.stage staged copy changes []
+                    Expect.isTrue (Staging.StagedModel.isDirty staged) "real staged edit"
+
+                let conflict () =
+                    match Staging.StagedModel.save staged true with
+                    | Ok _ -> failtest "overwrote a concurrent change"
+                    | Error e -> Expect.stringContains (SemctlError.message e) "changed on disk" path
+
+                    Expect.isTrue (Staging.StagedModel.isDirty staged) "still staged"
+
+                    Expect.notEqual
+                        staged.Db.Model.Tables.["Sales"].Measures.["Total"].Description
+                        staged.Saved.Model.Tables.["Sales"].Measures.["Total"].Description
+                        "edit retained"
+
+                stage ()
+                Expect.isOk (Staging.StagedModel.save staged false) "initial save"
+
+                if Directory.Exists path then
+                    write (Path.Combine(path, "notes.md")) "unmanaged"
+
+                stage ()
+                Expect.isOk (Staging.StagedModel.save staged false) "baseline updated"
+
+                if staged.Source.Format = ModelFormat.Tmdl then
+                    let extra = Path.Combine(path, "definition", "extra.tmdl")
+                    write extra "outside"
+                    stage ()
+                    conflict ()
+                    Expect.equal (File.ReadAllText extra) "outside" "not deleted as stale"
+                    File.Delete extra
+                    let table = Path.Combine(path, "definition", "tables", "Sales.tmdl")
+                    let bytes = File.ReadAllBytes table
+                    File.Delete table
+                    conflict ()
+                    Expect.isFalse (File.Exists table) "not recreated"
+                    File.WriteAllBytes(table, bytes)
+
+                ok (semctl [ "add"; path; "measure:Sales/Outside"; "-e"; "42"; "--save" ])
+                Staging.StagedModel.revert staged
+                stage ()
+                conflict ()
+                Expect.contains (measures path) "Outside" "other writer's measure")
+
         testCase "subcommands get the model after their own words"
         <| fun () ->
             use t = project ()
@@ -490,10 +582,10 @@ let terminalTests =
             HistoryFile = None
         }
 
-        match ModelIO.loadPath path with
+        match Staging.StagedModel.load ctx path with
         | Error e -> failtest (SemctlError.message e)
-        | Ok(source, db) ->
-            let code = InteractiveCommand.runSession ctx host options path source db terminal
+        | Ok staged ->
+            let code = InteractiveCommand.runSession ctx host options path staged terminal
             code, out.ToString(), err.ToString()
 
     testList "sm interactive at a terminal" [

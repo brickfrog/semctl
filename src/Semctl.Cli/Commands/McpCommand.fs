@@ -113,9 +113,9 @@ let run (ctx: Ctx) (args: ParseResults<Args>) (input: TextReader option) : Outco
     match checkedOptions with
     | Error outcome -> outcome
     | Ok(grants, data, save) ->
-        match Source.load ctx model with
+        match Staging.StagedModel.load ctx model with
         | Error e -> Failed e
-        | Ok(source, db) ->
+        | Ok staged ->
             let audit =
                 match args.TryGetResult Args.Audit_Log with
                 | None -> Ok None
@@ -133,11 +133,11 @@ let run (ctx: Ctx) (args: ParseResults<Args>) (input: TextReader option) : Outco
                     Audit = audit
                 }
 
-                let session = Server.Session.create ctx source db options
+                let session = Server.Session.create ctx staged options
                 let tools = Server.registered options |> List.map _.Name |> String.concat ", "
 
                 ctx.Err.WriteLine(
-                    $"sm mcp: serving {source.Path} over stdio (MCP {Server.protocolVersion}); tools: {tools}"
+                    $"sm mcp: serving {staged.Source.Path} over stdio (MCP {Server.protocolVersion}); tools: {tools}"
                 )
 
                 match input with

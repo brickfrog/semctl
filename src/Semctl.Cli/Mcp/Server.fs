@@ -89,10 +89,10 @@ type Session = {
     member s.Unsaved = s.Model.Unsaved
 
 module Session =
-    let create (ctx: Ctx) (source: ModelSource) (db: Database) (options: Options) = {
+    let create (ctx: Ctx) (model: Staging.StagedModel) (options: Options) = {
         Ctx = ctx
         Options = options
-        Model = Staging.StagedModel.create source db
+        Model = model
         Prepared = None
     }
 
@@ -626,6 +626,37 @@ type private BatchFiles(model: Staging.StagedModel) =
             }
     ]
 
+let private followReports (s: Session) (batch: BatchFiles) (effect: Mutation.Effect) =
+    let reports = Staging.reportsOf s.Source
+
+    let follow (current: Mutation.Effect) (oldRef, newRef) =
+        match reports, Report.Change.ofMove oldRef newRef with
+        | [], _
+        | _, None -> current
+        | _, Some change ->
+            let files, warnings = Report.planWith batch.Read reports change
+            batch.Add files
+
+            let notes =
+                match files with
+                | [] -> current.Notes
+                | _ ->
+                    let refs = plural (files |> List.sumBy _.References) "reference"
+                    let fileCount = plural files.Length "file"
+
+                    current.Notes
+                    @ [
+                        $"Updated {refs} in {fileCount} of the report (staged; written by save_model)"
+                    ]
+
+            {
+                current with
+                    Notes = notes
+                    Warnings = current.Warnings @ warnings
+            }
+
+    List.fold follow effect effect.Renamed
+
 let private operation
     (s: Session)
     (batch: BatchFiles)
@@ -706,36 +737,12 @@ let private operation
             else
                 Rename.apply p
 
-                // Report files that name the field are rewritten as `sm rename` does,
-                // staged with the batch and written by save_model.
-                let reports = Staging.reportsOf s.Source
-
-                let files, warnings =
-                    match reports, Report.Change.ofMove p.Target.Ref p.NewRef with
-                    | [], _
-                    | _, None -> [], []
-                    | _, Some change -> Report.planWith batch.Read reports change
-
-                batch.Add files
-
-                let updated =
-                    match files with
-                    | [] -> []
-                    | _ ->
-                        let refs = plural (files |> List.sumBy _.References) "reference"
-                        let fileCount = plural files.Length "file"
-
-                        [
-                            $"Updated {refs} in {fileCount} of the report (staged; written by save_model)"
-                        ]
-
-                return {
-                    Warnings = p.Warnings @ warnings
-                    Renamed = [ p.Target.Ref, p.NewRef ]
-                    Notes =
-                        $"Renamed {ObjectRef.format p.Target.Ref} -> {ObjectRef.format p.NewRef}"
-                        :: updated
-                }
+                return
+                    followReports s batch {
+                        Warnings = p.Warnings
+                        Renamed = [ p.Target.Ref, p.NewRef ]
+                        Notes = [ $"Renamed {ObjectRef.format p.Target.Ref} -> {ObjectRef.format p.NewRef}" ]
+                    }
         | "add" ->
             let! kind = Args.string op "kind"
             let! table = Args.optString op "table"
@@ -836,6 +843,7 @@ let private operation
                     DisplayFolder = folder
                 }
                 |> semctl
+                |> Result.map (followReports s batch)
         | "script" ->
             let! text = Args.string op "dax"
             return! ApplyScript.applyText "script" db text |> semctl
@@ -879,6 +887,10 @@ let private applyChanges (s: Session) (args: JsonObject) =
                             }
                         | Error f -> Error(AtOperation(i, f))))
                 (Ok Mutation.Effect.none)
+            |> Result.map (fun effect -> {
+                effect with
+                    Renamed = Diff.composeRenames s.Db effect.Renamed
+            })
 
         let! applied, resolved = SaveGate.applyResolving work edit
         let files = batch.Edits

@@ -491,6 +491,64 @@ let private relativeFiles (dir: string) =
     else
         []
 
+type DiskVersion = private DiskVersion of Map<string, string>
+
+/// All files an in-place save could replace or delete, including stale files.
+let managedFiles (source: ModelSource) = [
+    match source.Format with
+    | Xmla -> ()
+    | Bim -> yield source.Path
+    | Tmdl
+    | DatabaseJson ->
+        let managed =
+            if source.Format = Tmdl then
+                fun name -> isTmdlFile name || name.EndsWith(".tmd", StringComparison.OrdinalIgnoreCase)
+            else
+                FolderFormat.isManagedFile
+
+        for relative in relativeFiles source.Path do
+            if managed relative then
+                yield Path.Combine(source.Path, relative)
+
+        match source.Format, source.SemanticModelFolder with
+        | Tmdl, Some folder ->
+            for name in [ Pbip.modelBimFileName; Pbip.pbismFileName; Pbip.platformFileName ] do
+                let path = Path.Combine(folder, name)
+
+                if File.Exists path then
+                    yield path
+        | _ -> ()
+]
+
+let private diskVersion source =
+    managedFiles source
+    |> List.map (fun path -> Path.GetFullPath path, SaveJournal.digest (File.ReadAllBytes path))
+    |> Map.ofList
+
+/// Capture before deserialization so an intervening edit can't become the baseline for older data.
+let version (source: ModelSource) =
+    try
+        Ok(DiskVersion(diskVersion source))
+    with e ->
+        Error(LoadFailed(source.Path, e.Message))
+
+let internal guardVersion (journal: SaveJournal.Journal) source (DiskVersion expected) =
+    journal.Expected <- Some expected
+
+    let verify () =
+        let actual = diskVersion source
+        let wanted = journal.Expected.Value
+
+        if actual <> wanted then
+            Seq.append actual.Keys wanted.Keys
+            |> Seq.find (fun k -> actual.TryFind k <> wanted.TryFind k)
+            |> SaveJournal.conflict
+
+        DiskVersion actual
+
+    verify () |> ignore
+    verify
+
 /// Write a folder's files (relative '/'-separated paths): stale files the save owns are deleted
 /// first, by exact case (so a case-only rename on a case-insensitive file system doesn't delete the
 /// file it just wrote), with the folders they leave empty; then whatever changed is written. Files
