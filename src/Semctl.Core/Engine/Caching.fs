@@ -519,7 +519,19 @@ module MeasureCache =
     /// The functions that read a filter context's `ScopeMark`s (Functions/Filter.fs).
     let private readsScope =
         HashSet<string>(
-            [ "ALLSELECTED"; "ISFILTERED"; "ISCROSSFILTERED"; "HASONEFILTER"; "ISINSCOPE" ],
+            [
+                "ALLSELECTED"
+                "ISFILTERED"
+                "ISCROSSFILTERED"
+                "HASONEFILTER"
+                "ISINSCOPE"
+                // With no explicit relation the window functions evaluate an implicit ALLSELECTED.
+                "INDEX"
+                "WINDOW"
+                "OFFSET"
+                "RANK"
+                "ROWNUMBER"
+            ],
             StringComparer.OrdinalIgnoreCase
         )
 

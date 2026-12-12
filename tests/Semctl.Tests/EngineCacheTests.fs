@@ -32,6 +32,16 @@ let private one (p: Engine.Prepared) (dax: string) : QueryValue list =
 let tests =
     testList "Engine caches" [
 
+        testCase "implicit ALLSELECTED in INDEX respects both iterator scopes in either order" (fun () ->
+            let dax a b =
+                $"""DEFINE MEASURE Sales[LastId] = MAXX ( INDEX ( 1, , ORDERBY(Sales[Id], DESC) ), Sales[Id] )
+                    EVALUATE ROW ({a},{b})"""
+
+            let all = """ "all", SUMX ( VALUES(Sales[Id]), [LastId] ) """
+            let one = """ "one", SUMX ( FILTER(VALUES(Sales[Id]), Sales[Id] = 1), [LastId] ) """
+            returns p.Value (dax all one) [ [ 49; 1 ] ]
+            returns p.Value (dax one all) [ [ 1; 49 ] ])
+
         testCase "the same filters with different scope marks: ISINSCOPE through a measure" (fun () ->
             // A group of SUMMARIZECOLUMNS is in scope; a filter argument of CALCULATE on the same
             // column, with the same value, is not (dax.guide/isinscope). [Outer] only names [In],
