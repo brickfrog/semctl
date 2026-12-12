@@ -308,12 +308,7 @@ let rootFor (modelPath: string) =
         repositoryRoot modelPath |> Option.defaultWith Directory.GetCurrentDirectory
 
 /// Write the log (replacing the file, as --trx does).
-let write (path: string) (node: JsonNode) : Result<unit, SemctlError> =
-    try
-        File.WriteAllText(path, render node, UTF8Encoding false)
-        Ok()
-    with e ->
-        Error(SaveFailed(path, e.Message))
+let write (path: string) (node: JsonNode) : Result<unit, SemctlError> = ReportOutput.text path (render node)
 
 /// The usage line every command's --sarif shares.
 let usage =

@@ -17,6 +17,7 @@
     <Compile Include="Source.fs" />
     <Compile Include="Connections.fs" />
     <Compile Include="Findings.fs" />
+    <Compile Include="ReportOutput.fs" />
     <Compile Include="Sarif.fs" />
     <Compile Include="Trx.fs" />
     <Compile Include="Changes.fs" />

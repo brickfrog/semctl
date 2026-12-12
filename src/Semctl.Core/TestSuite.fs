@@ -257,6 +257,8 @@ type TestCase = {
     Tables: InlineTable list
     Filters: TestFilter list
     Body: TestBody
+    /// The source of a query loaded from a file, for report destination checks.
+    QueryFile: string option
     Expect: Expect
     /// For expected tables and snapshots (column expectations carry their own).
     Tolerance: SuiteTolerance
@@ -1176,6 +1178,9 @@ module TestSuite =
             Tables = mergeTables d.Tables (get "tables" |> Option.map inlineTables |> Option.defaultValue [])
             Filters = mergeFilters d.Filters (get "filters" |> Option.map filters |> Option.defaultValue [])
             Body = body
+            QueryFile =
+                get "query_file"
+                |> Option.map (fun v -> Path.GetFullPath(Path.Combine(d.Directory, asText "query_file" v)))
             Expect = expect
             Tolerance = testTolerance
             Skip = skip

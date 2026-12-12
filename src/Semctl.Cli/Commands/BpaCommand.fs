@@ -580,20 +580,22 @@ let private analyze (ctx: Ctx) (args: ParseResults<Args>) (modelPath: string) =
                             Ignored = r.Ignored |> List.filter inPaths
                     })
 
+                let trxPath, sarifPath = args.TryGetResult Args.Trx, args.TryGetResult Args.Sarif
+
+                let inputs =
+                    args.GetResults Args.Rules @ Option.toList (args.TryGetResult Args.Vpax)
+
                 let written =
-                    match args.TryGetResult Args.Trx with
-                    | None -> Ok()
-                    | Some path ->
-                        try
-                            File.WriteAllText(path, trx modelPath started results)
-                            Ok()
-                        with e ->
-                            Error(SaveFailed(path, e.Message))
+                    ReportOutput.check [ modelPath ] inputs [ trxPath; sarifPath ]
+                    |> Result.bind (fun () ->
+                        match trxPath with
+                        | None -> Ok()
+                        | Some path -> ReportOutput.text path (trx modelPath started results))
 
                 let written =
                     written
                     |> Result.bind (fun () ->
-                        match args.TryGetResult Args.Sarif with
+                        match sarifPath with
                         | None -> Ok()
                         | Some path -> Sarif.write path (sarif modelPath source results))
 

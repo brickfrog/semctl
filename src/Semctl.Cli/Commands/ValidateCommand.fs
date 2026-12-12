@@ -236,7 +236,10 @@ let writeSarif
     (findings: Findings.Finding list)
     =
     let index = SourceLocations.build source
-    Sarif.write path (Sarif.log (Sarif.rootFor modelPath) rules (Sarif.modelItems index findings) [])
+
+    ReportOutput.check [ modelPath ] [] [ Some path ]
+    |> Result.bind (fun () ->
+        Sarif.write path (Sarif.log (Sarif.rootFor modelPath) rules (Sarif.modelItems index findings) []))
 
 let run (ctx: Ctx) (args: ParseResults<Args>) =
     let modelPath = args.GetResult Args.Model

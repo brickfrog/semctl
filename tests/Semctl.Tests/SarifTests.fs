@@ -106,6 +106,40 @@ let private sha256 (s: string) =
 [<Tests>]
 let tests =
     testList "SARIF" [
+        testCase "analysis reports cannot overwrite inputs, aliases or each other" (fun () ->
+            let t, dir = repo ()
+            use _ = t
+            let model = Path.Combine(dir, "tables", "Sales.tmdl")
+            let original = File.ReadAllBytes model
+            let report = t.Combine "analysis.trx"
+            let schema = t.Combine "columns.json"
+            let schemaText = """{ "tables": { "Sales": ["Amount"] } }"""
+            write schema schemaText
+
+            for args in
+                [
+                    [ "validate"; dir; "--sarif"; model ]
+                    [ "lint"; dir; "--sarif"; model ]
+                    [ "bpa"; dir; "--trx"; model ]
+                    [ "bpa"; dir; "--trx"; report; "--sarif"; model ]
+                    [ "bpa"; dir; "--trx"; report; "--sarif"; report ]
+                    [ "schemacheck"; dir; "Sales"; "--source"; schema; "--trx"; model ]
+                    [ "schemacheck"; dir; "Sales"; "--source"; schema; "--sarif"; schema ]
+                ] do
+                let r = semctl args
+                Expect.equal r.Code ExitCode.output (string args + r.Err)
+                Expect.equal (File.ReadAllBytes model) original "model intact"
+                Expect.equal (File.ReadAllText schema) schemaText "schema intact"
+                Expect.isFalse (File.Exists report) "no earlier report was written"
+
+            if not (OperatingSystem.IsWindows()) then
+                let alias = t.Combine "alias"
+                Directory.CreateSymbolicLink(alias, dir) |> ignore
+                let dest = Path.Combine(alias, "tables", "Sales.tmdl")
+                let r = semctl [ "validate"; dir; "--sarif"; dest ]
+                Expect.equal r.Code ExitCode.output r.Err
+                Expect.equal (File.ReadAllBytes model) original "directory alias")
+
         testCase "the vendored schema is OASIS's file, unmodified"
         <| fun () ->
             Expect.equal

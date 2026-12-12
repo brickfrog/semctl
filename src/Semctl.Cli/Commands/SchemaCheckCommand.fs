@@ -286,17 +286,22 @@ let runWith (connect: SqlConnect) (ctx: Ctx) (args: ParseResults<Args>) =
             | Ok(modelSource, report) ->
                 let findings = report.Issues |> List.map toFinding
 
+                let trxPath, sarifPath = args.TryGetResult Args.Trx, args.TryGetResult Args.Sarif
+
+                let inputs =
+                    if source.StartsWith("sql:", StringComparison.OrdinalIgnoreCase) then
+                        []
+                    else
+                        [ source ]
+
                 let written =
-                    match args.TryGetResult Args.Trx with
-                    | None -> Ok()
-                    | Some path ->
-                        try
-                            File.WriteAllText(path, trx modelPath started report)
-                            Ok()
-                        with e ->
-                            Error(SaveFailed(path, e.Message))
+                    ReportOutput.check [ modelPath ] inputs [ trxPath; sarifPath ]
                     |> Result.bind (fun () ->
-                        match args.TryGetResult Args.Sarif with
+                        match trxPath with
+                        | None -> Ok()
+                        | Some path -> ReportOutput.text path (trx modelPath started report))
+                    |> Result.bind (fun () ->
+                        match sarifPath with
                         | None -> Ok()
                         | Some path -> ValidateCommand.writeSarif path modelPath modelSource sarifRules findings)
 

@@ -313,7 +313,8 @@ let private check (ctx: Ctx) (args: ParseResults<CheckArgs>) =
 
                     match args.TryGetResult CheckArgs.Sarif with
                     | Some path ->
-                        Sarif.write path (checkSarif model source selected shown)
+                        ReportOutput.check [ model ] [ directory ] [ Some path ]
+                        |> Result.bind (fun () -> Sarif.write path (checkSarif model source selected shown))
                         |> Result.map (fun () -> loaded, issues, shown)
                     | None -> Ok(loaded, issues, shown))
 

@@ -38,7 +38,8 @@ the code as its title.
 `validate`, `bpa`, `lint`, `data check` and `schemacheck` take `--sarif <file>`: they also write their findings as a
 [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) log, the format code scanning
 UIs (GitHub's among them) read. Like `--trx`, it replaces the file, and it is written on a clean run too (with no
-results). It doesn't change the command's own output or exit code.
+results). Choose separate paths for reports and inputs. A report path that points to the model, a
+fixture or another report requested in the same command is refused before any report is written.
 
 - **One run, one result per finding**, in the command's own order (`validate` lists every issue, not just the root
   causes). `level` is `error`, `warning` or `note` (for info). `message` starts with the object's reference.

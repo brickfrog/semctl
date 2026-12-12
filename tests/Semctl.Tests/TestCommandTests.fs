@@ -670,6 +670,43 @@ tests:
                 ExitCode.ok
                 "--data wins over the suite's")
 
+        testCase "report overwrite checks the XML root and protects inputs even with force" (fun () ->
+            let t, path = setup ()
+            use _ = t
+            let db = loadModel path
+            db.Model.Description <- "See <TestRun> and <testsuites>."
+            write path (JsonSerializer.SerializeDatabase db)
+            let suite = tests t "  - name: t\n    measure: Amount\n    expect: 625\n"
+            let notes = t.Combine "notes.xml"
+            write notes "<notes><TestRun/></notes>"
+            let original = File.ReadAllBytes path
+            let first = t.Combine "first.trx"
+
+            for dest, extra in
+                [
+                    path, []
+                    path, [ "--force" ]
+                    suite, [ "--force" ]
+                    notes, []
+                    first, []
+                    t.Combine("data", "Sales.csv"), [ "--force" ]
+                ] do
+                let r = semctl ([ "test"; "run"; path; "--trx"; first; "--junit"; dest ] @ extra)
+                Expect.equal r.Code ExitCode.output (dest + r.Err)
+                Expect.isFalse (File.Exists first) "neither report written"
+                Expect.equal (File.ReadAllBytes path) original "BIM intact"
+                Expect.equal (File.ReadAllText notes) "<notes><TestRun/></notes>" "nested TestRun is not the root"
+
+            for args in
+                [
+                    [ "validate"; path; "--sarif"; path ]
+                    [ "bpa"; path; "--trx"; path ]
+                    [ "test"; "run"; path; "--trx"; path ]
+                ] do
+                let r = semctl args
+                Expect.equal r.Code ExitCode.output r.Err
+                Expect.equal (File.ReadAllBytes path) original "model preserved")
+
         testCase "an invalid suite stops everything, with file and line" (fun () ->
             let t, path = setup ()
             use _ = t

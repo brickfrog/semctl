@@ -745,11 +745,17 @@ let private checkReport (path: string) (force: bool) : Result<unit, SemctlError>
     let full = Path.GetFullPath path
 
     let isReport () =
-        use reader = new StreamReader(full)
-        let buffer = Array.zeroCreate<char> 1024
-        let read = reader.Read(buffer, 0, buffer.Length)
-        let head = String(buffer, 0, read)
-        head.Contains "<TestRun" || head.Contains "<testsuites"
+        try
+            use reader =
+                Xml.XmlReader.Create(
+                    full,
+                    Xml.XmlReaderSettings(DtdProcessing = Xml.DtdProcessing.Prohibit, XmlResolver = null)
+                )
+
+            reader.MoveToContent() = Xml.XmlNodeType.Element
+            && (reader.LocalName = "TestRun" || reader.LocalName = "testsuites")
+        with :? Xml.XmlException ->
+            false
 
     try
         if Directory.Exists full then
@@ -773,8 +779,7 @@ let private writeReport (path: string) (force: bool) (document: XDocument) : Res
             | "" -> ()
             | directory -> Directory.CreateDirectory directory |> ignore
 
-            document.Save full
-            Ok()
+            ReportOutput.write full (fun stream -> document.Save stream)
         with
         | :? IOException
         | :? UnauthorizedAccessException as e -> Error(SaveFailed(full, e.Message)))
@@ -830,6 +835,8 @@ let private finish (ctx: Ctx) (options: ReportOptions) (r: Report) : Outcome =
 /// What `run` and `compare` share on the command line.
 type private Shared = {
     Paths: string list
+    Models: string list
+    Data: string list
     Filters: string list
     Tags: string list
     FailFast: bool
@@ -886,6 +893,26 @@ let private execute
         match
             checkReports options
             |> Result.bind (fun () -> findSuites (Some model) shared.Paths)
+            |> Result.bind (fun suites ->
+                let inputs = [
+                    yield! shared.Data
+                    yield! List.map fst suites.Invalid
+                    for suite in suites.Valid do
+                        yield suite.File
+                        yield! Option.toList suite.Data
+                        yield Snapshots.fileOf suite.File
+
+                        for test in suite.Tests do
+                            yield! Option.toList test.QueryFile
+                            yield! Option.toList test.Data
+
+                            match test.Expect.Table with
+                            | Some(TableExpect.File file) -> yield file
+                            | _ -> ()
+                ]
+
+                ReportOutput.check shared.Models (List.distinct inputs) [ options.Trx; options.Junit ]
+                |> Result.map (fun () -> suites))
         with
         | Error e -> Failed e
         | Ok suites when not suites.Invalid.IsEmpty ->
@@ -936,6 +963,8 @@ let private runTests (ctx: Ctx) (args: ParseResults<RunArgs>) =
             model
             {
                 Paths = paths
+                Models = [ model ]
+                Data = Option.toList data
                 Filters = parseList (args.GetResults RunArgs.Filter)
                 Tags = parseList (args.GetResults RunArgs.Tag)
                 FailFast = args.Contains RunArgs.Fail_Fast
@@ -990,6 +1019,8 @@ let private compare (ctx: Ctx) (args: ParseResults<CompareArgs>) =
             model
             {
                 Paths = paths
+                Models = [ model; against ]
+                Data = List.choose id [ data; againstData ]
                 Filters = parseList (args.GetResults CompareArgs.Filter)
                 Tags = parseList (args.GetResults CompareArgs.Tag)
                 FailFast = args.Contains CompareArgs.Fail_Fast
