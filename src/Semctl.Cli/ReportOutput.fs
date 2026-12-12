@@ -8,21 +8,35 @@ open Semctl
 
 /// Resolve aliases in the directory path as well as the final file name.
 let private canonical path =
+    let mutable links = 0
+
     let rec resolve (name: string) =
-        match Path.GetDirectoryName name with
-        | null -> name
-        | parent ->
-            let path = Path.Combine(resolve parent, Path.GetFileName name)
+        let root = Path.GetPathRoot name
+
+        let parts =
+            name.Substring(root.Length).Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)
+
+        let follow (parent: string) (part: string) =
+            let current = Path.Combine(parent, part)
 
             let info: FileSystemInfo =
-                if Directory.Exists path then
-                    DirectoryInfo path
+                if Directory.Exists current then
+                    DirectoryInfo current
                 else
-                    FileInfo path
+                    FileInfo current
 
-            match (if info.Exists then info.ResolveLinkTarget(true) else null) with
-            | null -> path
-            | target -> target.FullName
+            match (if info.Exists then info.ResolveLinkTarget(false) else null) with
+            | null -> current
+            | target ->
+                // A target can itself have linked parents, e.g. /var on macOS.
+                links <- links + 1
+
+                if links > 40 then
+                    raise (IOException($"too many symbolic links in {path}"))
+
+                resolve target.FullName
+
+        Array.fold follow root parts
 
     resolve (Path.GetFullPath path)
 

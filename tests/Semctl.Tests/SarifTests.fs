@@ -133,12 +133,16 @@ let tests =
                 Expect.isFalse (File.Exists report) "no earlier report was written"
 
             if not (OperatingSystem.IsWindows()) then
-                let alias = t.Combine "alias"
-                Directory.CreateSymbolicLink(alias, dir) |> ignore
-                let dest = Path.Combine(alias, "tables", "Sales.tmdl")
-                let r = semctl [ "validate"; dir; "--sarif"; dest ]
-                Expect.equal r.Code ExitCode.output r.Err
-                Expect.equal (File.ReadAllBytes model) original "directory alias")
+                let parent = t.Combine "parent-alias"
+                Directory.CreateSymbolicLink(parent, Path.GetDirectoryName dir) |> ignore
+
+                for name, target in [ "direct", dir; "nested", Path.Combine(parent, Path.GetFileName dir) ] do
+                    let alias = t.Combine name
+                    Directory.CreateSymbolicLink(alias, target) |> ignore
+                    let dest = Path.Combine(alias, "tables", "Sales.tmdl")
+                    let r = semctl [ "validate"; dir; "--sarif"; dest ]
+                    Expect.equal r.Code ExitCode.output (name + r.Err)
+                    Expect.equal (File.ReadAllBytes model) original name)
 
         testCase "the vendored schema is OASIS's file, unmodified"
         <| fun () ->
