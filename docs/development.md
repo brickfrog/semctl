@@ -92,7 +92,8 @@ placed as the [DAX Guide](https://dax.guide/operators/) places them. `NOT` is al
 function: `NOT (a) = b` is `NOT ((a) = b)`. The two sources disagree about `IN` (Microsoft lists it with the
 comparisons, the DAX Guide above `^`); the parser follows Microsoft.
 
-Limits, so that nothing can overflow the stack: expressions may nest 256 levels deep, and a tree is at most
+Expressions may nest 256 levels deep, including the innermost expression. A literal in 255 pairs of
+parentheses fits. A thread with little stack space can hit the stack guard earlier. A tree is at most
 `DaxParser.maxDepth` (500) levels deep, which also caps an unparenthesised chain of one operator at 499 operators.
 Anything deeper is an error, not a tree.
 

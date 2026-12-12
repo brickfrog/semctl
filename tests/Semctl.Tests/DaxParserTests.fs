@@ -1860,7 +1860,21 @@ let fuzzTests =
 
                     wellBehaved text)
 
-        testCase "nesting up to the limit parses"
+        testCase "the 256 nesting levels include the leaf" (fun () ->
+            let nested n =
+                String.replicate n "(" + "1" + String.replicate n ")"
+
+            boundedOn 8192 "nesting boundary" (fun () ->
+                match parseExpression (nested 255) with
+                | Ok e -> Expect.equal (depth e) 256 "255 pairs and one literal"
+                | Error errors -> failtest (messages errors)
+
+                match parseExpression (nested 256) with
+                | Ok _ -> failtest "parsed 257 levels"
+                | Error errors ->
+                    Expect.exists errors (fun e -> e.Message.Contains "more than 256 levels") (messages errors)))
+
+        testCase "balanced expressions near the nesting limit round-trip"
         <| fun () ->
             for opener, closer in [ "(", ")"; "{", "}"; "F(", ")"; "- ", ""; "NOT ", ""; "IF(a, 1 + ", ")" ] do
                 let levels = if opener = "IF(a, 1 + " then 120 else 250
@@ -1879,13 +1893,26 @@ let fuzzTests =
 
         testCase "on a stack too small for the nesting, an error rather than a crash"
         <| fun () ->
-            for opener in [ "("; "{"; "F("; "- "; "IF(a, 1 + "; "VAR x = " ] do
-                let input = String.replicate 250 opener + "1"
+            for opener, closer in
+                [
+                    "(", ")"
+                    "{", "}"
+                    "F(", ")"
+                    "- ", ""
+                    "IF(a, 1 + ", ")"
+                    "VAR x = ", " RETURN x"
+                ] do
+                let levels = if opener = "IF(a, 1 + " then 120 else 250
+                let input = String.replicate levels opener + "1" + String.replicate levels closer
 
                 boundedOn 160 opener (fun () ->
                     match parseExpression input with
                     | Ok _ -> ()
-                    | Error errors -> Expect.isNonEmpty errors opener)
+                    | Error errors ->
+                        Expect.exists
+                            errors
+                            (fun e -> e.Message.Contains "this is nested too deeply to read on this thread's stack")
+                            (messages errors))
 
                 boundedOn 256 $"{opener} (headroom)" (fun () ->
                     match withSmallHeadroom 5 (fun () -> parseExpression input) with
