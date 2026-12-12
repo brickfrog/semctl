@@ -197,9 +197,14 @@ exactly; a whole number equals the same decimal number (`350` matches a decimal 
 | `snapshot: true` | *(sm)* the result recorded by `sm test snapshot` |
 | `error: true`, `error: <code>`, or `error: { code, message }` | the query must fail; with the error's code, and/or text its message contains |
 
+A query checks every assertion, including any rows, columns or values given alongside `snapshot: true`.
+`columns` needs at least one name. A JSON result file can contain a single raw result or the full
+`sm query --json` document with exactly one complete result. Truncated results are refused.
+
 Columns are named as you'd say them: `Revenue` is the result's `[Revenue]`, `Region` its `Sales[Region]` (when only
 one column ends that way), and the full name always works. In a CSV file an empty field is BLANK and `""` the empty
-string, as in fixtures, and each field is read as the type of the result column it is compared with.
+string, as in fixtures. Quoting a numeric or boolean field leaves its column type intact.
+Bounds compare whole numbers exactly, including adjacent values above 2^53.
 
 **Tolerance.** `tolerance` is relative (0.01 is 1%, of the larger of the two numbers), `tolerance_abs` absolute; with
 both, either is enough. They apply to every number, whole and fixed decimal included. A test's replaces the
@@ -257,7 +262,10 @@ directory, and a problem stops the run naming the suite file, the table's line a
 `"source"`, `"suites": [{name, file, summary, tests: [{name, outcome, line, tags, durationMs, code?, message?,
 differences?, query}]}]`, `"invalidSuites": [{file, validationErrors}]` and `"testSummary": {passed, failed,
 errored, unsupported, skipped, invalidSuites, durationMs, total}`. In the report files an unsupported test is "not
-executed" (TRX) or skipped (JUnit), and a failure with `--strict`.
+executed" (TRX) or skipped (JUnit), and a failure with `--strict`. When no test reaches a verdict,
+`TEST_NONE_RAN` fails the TRX run and adds one JUnit error case. JUnit totals include these cases and
+invalid suites. Report paths must be distinct from each other and the inputs, even with `--force`.
+An existing report is recognized by its `TestRun` or `testsuites` XML root.
 
 **Against a server** (`xmla:<server>;<database>`) each test's query is sent as it is, over one connection, with the
 credentials of [connected mode](xmla.md#connected-mode-connect-query-deploy-remote-models). The server has its own data:
@@ -278,7 +286,9 @@ A test with `expect: { snapshot: true }` passes when its result is the one recor
 next to `<suite>.test.yaml`. `sm test snapshot <model> [suites...]` evaluates those tests and shows what
 recording would change (`+` new, `~` changed with the differences, `=` unchanged, `-` recorded but no longer a
 test, `!` can't be recorded); **it is a dry run unless `--save` is given**. `--filter` / `--tag` record some tests
-and leave the other snapshots alone.
+and leave the other snapshots alone. Give sibling suites distinct stems. For example,
+`sales.test.yaml` and `sales.test.json` would both own `sales.snapshot.json`. You can preview either
+suite, but saving or using an ambiguous baseline fails before it can overwrite another suite's results.
 
 The file is meant for version control: tests by name, a row per line, rows sorted unless the query has an `ORDER
 BY`, LF line ends, no timestamps; recording an unchanged model changes no byte. A test that errors or is

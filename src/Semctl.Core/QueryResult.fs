@@ -169,6 +169,27 @@ module QueryValue =
         | QueryValue.DateTime d -> JsonValue.Create(dateTimeText d)
         | QueryValue.Binary b -> JsonValue.Create(Convert.ToBase64String b)
 
+    /// Variant cells need a type tag when their JSON spelling would imply a different type.
+    let internal rowToJson (columns: QueryColumn array) (row: QueryValue array) =
+        let cell (column: QueryColumn) value =
+            let tagged =
+                match value with
+                | QueryValue.DateTime _
+                | QueryValue.Decimal _
+                | QueryValue.Binary _ -> true
+                | QueryValue.Double d -> not (Double.IsFinite d)
+                | _ -> false
+
+            if column.Type = QueryType.Variant && tagged then
+                let o = JsonObject()
+                o.["type"] <- JsonValue.Create(QueryType.token (typeOf value).Value)
+                o.["value"] <- toJson value
+                o :> JsonNode
+            else
+                toJson value
+
+        JsonArray(Array.map2 cell columns row)
+
     let private isoFormats = [|
         "yyyy-MM-dd'T'HH:mm:ss"
         "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF"
@@ -418,12 +439,8 @@ module QueryResult =
                 |]
             )
 
-        o.["rows"] <-
-            JsonArray(
-                [|
-                    for row in r.Rows -> JsonArray(row |> Array.map QueryValue.toJson) :> JsonNode
-                |]
-            )
+        let rowJson = QueryValue.rowToJson (Array.ofList r.Columns)
+        o.["rows"] <- JsonArray([| for row in r.Rows -> rowJson row :> JsonNode |])
 
         o.["rowCount"] <- JsonValue.Create r.Rows.Length
         o.["truncated"] <- JsonValue.Create r.Truncated
@@ -690,6 +707,16 @@ module QueryResult =
             (if d < 0m then -n else n), BigInteger.Pow(10I, (bits.[3] >>> 16) &&& 0xff)
         | QueryValue.Double d -> doubleFraction d
         | _ -> invalidOp "expected a number"
+
+    /// Compare a numeric value with a finite bound without rounding either operand.
+    let internal compareToBound value limit =
+        match value with
+        | QueryValue.Double d when Double.IsNaN d -> None
+        | QueryValue.Double d when Double.IsInfinity d -> Some(sign d)
+        | _ ->
+            let x, dx = fraction value
+            let y, dy = fraction limit
+            Some(compare (x * dy) (y * dx))
 
     let private numericEqual (o: CompareOptions) a b =
         match a, b with

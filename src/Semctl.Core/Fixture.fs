@@ -501,6 +501,22 @@ module Fixture =
 
                 ValueSome(if negative then -value else value)
 
+    let internal tryBoolean (text: ReadOnlySpan<char>) =
+        let t = text.Trim()
+
+        if
+            t.Equals("true".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || t.Equals("1".AsSpan(), StringComparison.Ordinal)
+        then
+            ValueSome true
+        elif
+            t.Equals("false".AsSpan(), StringComparison.OrdinalIgnoreCase)
+            || t.Equals("0".AsSpan(), StringComparison.Ordinal)
+        then
+            ValueSome false
+        else
+            ValueNone
+
     /// Add a field's text to a column as a value of the column's type; false if it isn't one.
     /// An empty (or, outside text columns, all-space) field is BLANK; a quoted empty field in a text
     /// column is the empty string.
@@ -557,22 +573,11 @@ module Fixture =
             else
                 false
         | DaxType.Boolean ->
-            let t = text.Trim()
-
-            if
-                t.Equals("true".AsSpan(), StringComparison.OrdinalIgnoreCase)
-                || t.Equals("1".AsSpan(), StringComparison.Ordinal)
-            then
-                b.AddBoolean true
+            match tryBoolean text with
+            | ValueSome value ->
+                b.AddBoolean value
                 true
-            elif
-                t.Equals("false".AsSpan(), StringComparison.OrdinalIgnoreCase)
-                || t.Equals("0".AsSpan(), StringComparison.Ordinal)
-            then
-                b.AddBoolean false
-                true
-            else
-                false
+            | ValueNone -> false
         | DaxType.DateTime ->
             match DaxValue.parseIsoSerial text with
             | ValueSome serial ->

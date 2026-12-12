@@ -229,30 +229,26 @@ let private compareResults
     QueryResult.compareNumbers tolerance.IsSet options expected actual
     |> differences types
 
-let private asNumber (v: QueryValue) : double option =
-    match v with
-    | QueryValue.Int64 i -> Some(double i)
-    | QueryValue.Double d -> Some d
-    | QueryValue.Decimal d -> Some(double d)
-    | _ -> None
+let private checkBounds (what: string) (b: Bounds) (value: QueryValue) : string list = [
+    let meets op limit =
+        QueryResult.compareToBound value limit |> Option.exists (fun c -> op c 0)
 
-let private checkBounds (what: string) (b: Bounds) (value: double) : string list = [
-    let number (d: double) = d.ToString("R", inv)
+    let number = QueryValue.text
 
     match b.Gt with
-    | Some limit when not (value > limit) -> $"{what} is {number value}, expected more than {number limit}"
+    | Some limit when not (meets (>) limit) -> $"{what} is {number value}, expected more than {number limit}"
     | _ -> ()
 
     match b.Gte with
-    | Some limit when not (value >= limit) -> $"{what} is {number value}, expected {number limit} or more"
+    | Some limit when not (meets (>=) limit) -> $"{what} is {number value}, expected {number limit} or more"
     | _ -> ()
 
     match b.Lt with
-    | Some limit when not (value < limit) -> $"{what} is {number value}, expected less than {number limit}"
+    | Some limit when not (meets (<) limit) -> $"{what} is {number value}, expected less than {number limit}"
     | _ -> ()
 
     match b.Lte with
-    | Some limit when not (value <= limit) -> $"{what} is {number value}, expected {number limit} or less"
+    | Some limit when not (meets (<=) limit) -> $"{what} is {number value}, expected {number limit} or less"
     | _ -> ()
 ]
 
@@ -285,9 +281,11 @@ let private checkValue (column: QueryColumn) (actual: QueryValue) (e: ValueExpec
     | None -> ()
 
     if not e.Bounds.IsEmpty then
-        match asNumber actual with
-        | Some n -> yield! checkBounds column.Name e.Bounds n
-        | None -> $"{column.Name} is {show actual}, expected a number"
+        match actual with
+        | QueryValue.Int64 _
+        | QueryValue.Double _
+        | QueryValue.Decimal _ -> yield! checkBounds column.Name e.Bounds actual
+        | _ -> $"{column.Name} is {show actual}, expected a number"
 ]
 
 /// The text of one CSV field as the value it stands for in a column of this type.
@@ -301,6 +299,22 @@ let private csvValue (columnType: QueryType option) (text: string) (quoted: bool
             match SuiteValue.tryDate text with
             | Some d -> QueryValue.DateTime d
             | None -> QueryValue.String text
+        | Some QueryType.Decimal ->
+            match Decimal.TryParse(text, NumberStyles.Float, inv) with
+            | true, d -> QueryValue.Decimal d
+            | _ -> QueryValue.String text
+        | Some QueryType.Double ->
+            match Double.TryParse(text, NumberStyles.Float, inv) with
+            | true, d -> QueryValue.Double d
+            | _ -> QueryValue.String text
+        | Some QueryType.Int64 ->
+            match Int64.TryParse(text, NumberStyles.Integer, inv) with
+            | true, i -> QueryValue.Int64 i
+            | _ -> QueryValue.String text
+        | Some QueryType.Boolean ->
+            match Fixture.tryBoolean (text.AsSpan()) with
+            | ValueSome b -> QueryValue.Boolean b
+            | _ -> QueryValue.String text
         | _ when quoted -> QueryValue.String text
         | _ -> expectedValue columnType (SuiteValue.ofPlain text)
 
@@ -373,7 +387,15 @@ let private expectedTable (table: TableExpect) (actual: QueryResult) : Result<Qu
             match JsonNode.Parse(File.ReadAllText path, Nullable(), documentOptions) with
             | :? JsonObject as o ->
                 // A result as `sm query --json` writes one.
-                QueryResult.ofJson o
+                (match o.["results"] with
+                 | :? JsonArray as results when results.Count = 1 -> QueryResult.ofJson results.[0]
+                 | _ when o.ContainsKey "results" -> Error "expected exactly one query result"
+                 | _ -> QueryResult.ofJson o)
+                |> Result.bind (fun r ->
+                    if r.Truncated then
+                        Error "the expected result is truncated"
+                    else
+                        Ok r)
                 |> Result.mapError (fun e -> $"{path}: {e}")
                 |> Result.map (fun r -> {
                     r with
@@ -440,7 +462,8 @@ let private check (t: TestCase) (ordered: bool) (actual: QueryResult) : Result<s
 
             match e.Rows with
             | Some(RowsExpect.Exactly n) when actual.Rows.Length <> n -> $"{actual.Rows.Length} rows, expected {n}"
-            | Some(RowsExpect.Within limits) -> yield! checkBounds "the row count" limits (double actual.Rows.Length)
+            | Some(RowsExpect.Within limits) ->
+                yield! checkBounds "the row count" limits (QueryValue.Int64(int64 actual.Rows.Length))
             | _ -> ()
 
             match e.Empty with
@@ -474,6 +497,27 @@ module Snapshots =
     /// The snapshot file of a suite file.
     let fileOf (suiteFile: string) : string =
         TestSuite.stem suiteFile + ".snapshot.json"
+
+    /// Reserve a sidecar for just one suite, even when only one sibling was selected.
+    let checkOwner (suiteFile: string) =
+        let path = Path.GetFullPath(fileOf suiteFile)
+
+        try
+            let siblings =
+                Directory.EnumerateFiles(Path.GetDirectoryName path)
+                |> Seq.filter (fun f ->
+                    TestSuite.isSuiteFile f
+                    && String.Equals(fileOf f, path, StringComparison.OrdinalIgnoreCase))
+                |> Seq.toList
+
+            match siblings with
+            | _ :: _ :: _ ->
+                let names = siblings |> List.map Path.GetFileName |> String.concat ", "
+                Error(LoadFailed(path, $"multiple suites share this snapshot file ({names}); give them distinct names"))
+            | _ -> Ok()
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException as e -> Error(LoadFailed(path, e.Message))
 
     /// The rows in one order whatever order they came in: by their text, then their types.
     let sortRows (r: QueryResult) : QueryResult =
@@ -535,10 +579,12 @@ module Snapshots =
                     "      \"rows\": ["
             )
 
+            let rowJson = QueryValue.rowToJson (Array.ofList r.Columns)
+
             r.Rows
             |> List.iteri (fun j row ->
                 let comma = if j < r.Rows.Length - 1 then "," else ""
-                let values = JsonArray(row |> Array.map QueryValue.toJson)
+                let values = rowJson row
                 line $"        {values.ToJsonString compact}{comma}")
 
             if not r.Rows.IsEmpty then
@@ -881,20 +927,21 @@ let private judge (snapshots: Map<string, QueryResult>) (t: TestCase) (dax: stri
             | [ [| QueryValue.Boolean true |] ] -> TestOutcome.Passed
             | [ [| value |] ] -> TestOutcome.Failed($"the assertion is {show value}, not TRUE", [])
             | _ -> TestOutcome.Errored("test-query", "the assertion did not return one value")
-        | _, { Snapshot = true } ->
-            let ordered, actual = snapshotOf t dax actual
-
-            match snapshots.TryFind t.Name with
-            | None ->
-                TestOutcome.Failed(
-                    "no snapshot is recorded for this test (record it with `sm test snapshot <model> --save`)",
-                    []
-                )
-            | Some expected -> failed (compareResults t.Tolerance ordered (not t.Tolerance.IsSet) expected actual)
         | _ ->
             let ordered = defaultArg t.Expect.Ordered (hasOrderBy dax)
 
             match check t ordered actual with
+            | Ok problems when t.Expect.Snapshot ->
+                let snapshotProblems =
+                    match snapshots.TryFind t.Name with
+                    | None -> [
+                        "no snapshot is recorded for this test (record it with `sm test snapshot <model> --save`)"
+                      ]
+                    | Some expected ->
+                        let _, recorded = snapshotOf t dax actual
+                        compareResults t.Tolerance ordered (not t.Tolerance.IsSet) expected recorded
+
+                failed (problems @ snapshotProblems)
             | Ok problems -> failed problems
             | Error problem -> TestOutcome.Errored("test-expectation", problem)
 
@@ -996,7 +1043,10 @@ let run (target: Target) (options: RunOptions) (suites: TestSuiteFile list) : Re
         match snapshots.TryGetValue suite.File with
         | true, s -> s
         | _ ->
-            let s = Snapshots.load suite.File
+            let s =
+                Snapshots.checkOwner suite.File
+                |> Result.bind (fun () -> Snapshots.load suite.File)
+
             snapshots.[suite.File] <- s
             s
 

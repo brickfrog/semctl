@@ -175,7 +175,8 @@ with its format string, `null` where it has none. `rows` keeps the values. Witho
 there. See [format strings](dax-engine.md#format-strings).
 
 Read `decimal` values with a decimal type; a parser that goes through binary floating point can lose digits. In a
-`variant` column a number with a decimal point may be a `double` or a `decimal`. In text and CSV output BLANK is
+`variant` column, decimal, date/time, binary and non-finite double values carry a type tag, for example
+`{"type":"decimal","value":12.5}`. A bare fractional number is a double. In text and CSV output BLANK is
 empty, booleans are `TRUE`/`FALSE`, and CSV writes an empty string as `""`. The type is `Semctl.QueryResult` in
 `Semctl.Core`; `QueryValue.toJson` is the encoder.
 

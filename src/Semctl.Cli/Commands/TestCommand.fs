@@ -384,6 +384,16 @@ let private detailText (details: string list) =
     else
         shown
 
+let private noVerdict (r: Report) =
+    r.Invalid.IsEmpty
+    && not (
+        r.Suites
+        |> List.exists (fun s -> s.Results |> List.exists (fun t -> TestOutcome.isVerdict t.Outcome))
+    )
+
+let private noVerdictMessage =
+    "no test was run to a verdict: none passed and none failed (they were filtered out, pending, skipped or unsupported)"
+
 let private findingsOf (r: Report) : Findings.Finding list = [
     for (file, issues) in r.Invalid do
         for i in issues ->
@@ -412,21 +422,8 @@ let private findingsOf (r: Report) : Findings.Finding list = [
             | TestOutcome.Passed
             | TestOutcome.Skipped _ -> ()
 
-    // A run that reached no verdict tested nothing: that is never a pass.
-    if
-        r.Invalid.IsEmpty
-        && not (
-            r.Suites
-            |> List.exists (fun s -> s.Results |> List.exists (fun t -> TestOutcome.isVerdict t.Outcome))
-        )
-    then
-        yield
-            finding
-                Findings.Severity.Error
-                "TEST_NONE_RAN"
-                "TestSuite"
-                "(run)"
-                "no test was run to a verdict: none passed and none failed (they were filtered out, pending, skipped or unsupported)"
+    if noVerdict r then
+        yield finding Findings.Severity.Error "TEST_NONE_RAN" "TestSuite" "(run)" noVerdictMessage
 ]
 
 let private resultJson (t: TestResult) : JsonNode =
@@ -616,6 +613,11 @@ let private trx (r: Report) (strict: bool) (finished: DateTime) : XDocument =
     ]
 
     let runInfos: Trx.RunInfo list = [
+        if noVerdict r then
+            yield {
+                Timestamp = finished
+                Text = $"TEST_NONE_RAN: {noVerdictMessage}"
+            }
         for file, issues in r.Invalid do
             for i in issues ->
                 {
@@ -655,17 +657,28 @@ let private junit (r: Report) (strict: bool) : XDocument =
 
     let all = r.Suites |> List.collect _.Results
 
+    let runErrors = [
+        for file, issues in r.Invalid ->
+            file,
+            "the suite is valid",
+            "TEST_SUITE_INVALID",
+            "the suite is not valid",
+            issues |> List.map SuiteIssue.format |> String.concat "\n"
+        if noVerdict r then
+            yield "(run)", "at least one test reached a verdict", "TEST_NONE_RAN", noVerdictMessage, noVerdictMessage
+    ]
+
     XDocument(
         XElement(
             XName.Get "testsuites",
             attr "name" $"sm {r.Command}",
-            attr "tests" all.Length,
+            attr "tests" (all.Length + runErrors.Length),
             attr "failures" (failures all),
-            attr "errors" (errors all + r.Invalid.Length),
+            attr "errors" (errors all + runErrors.Length),
             attr "skipped" (skipped all),
             attr "time" (seconds r.Elapsed),
             [
-                for (file, issues) in r.Invalid ->
+                for (file, name, code, message, detail) in runErrors ->
                     XElement(
                         XName.Get "testsuite",
                         attr "name" (Path.GetFileName file),
@@ -676,14 +689,9 @@ let private junit (r: Report) (strict: bool) : XDocument =
                         attr "skipped" 0,
                         XElement(
                             XName.Get "testcase",
-                            attr "name" "the suite is valid",
+                            attr "name" name,
                             attr "classname" (Path.GetFileName file),
-                            XElement(
-                                XName.Get "error",
-                                attr "type" "TEST_SUITE_INVALID",
-                                attr "message" "the suite is not valid",
-                                Trx.xmlSafe (issues |> List.map SuiteIssue.format |> String.concat "\n")
-                            )
+                            XElement(XName.Get "error", attr "type" code, attr "message" message, Trx.xmlSafe detail)
                         )
                     )
 
@@ -1074,23 +1082,33 @@ let private snapshot (ctx: Ctx) (args: ParseResults<SnapshotArgs>) =
                     Elapsed = TimeSpan.Zero
                 }
         | Ok suites ->
-            let recorded =
-                withTarget ctx model (args.TryGetResult SnapshotArgs.Data) (fun source target ->
-                    TestRun.snapshot target options suites.Valid
-                    |> Result.map (fun result -> source, result))
+            let preflight =
+                if not save then
+                    Ok()
+                else
+                    let owners =
+                        suites.Valid
+                        |> List.filter (fun s -> s.Tests |> List.exists _.Expect.Snapshot)
+                        |> List.map _.File
+
+                    owners
+                    |> resultTraverse Snapshots.checkOwner
+                    |> Result.bind (fun _ ->
+                        ReportOutput.check [ model ] [] [ for file in owners -> Some(Snapshots.fileOf file) ])
+
+            let checkedRecording =
+                preflight
+                |> Result.bind (fun () ->
+                    withTarget ctx model (args.TryGetResult SnapshotArgs.Data) (fun source target ->
+                        TestRun.snapshot target options suites.Valid
+                        |> Result.map (fun result -> source, result)))
 
             let write (s: SuiteSnapshots) : Result<unit, SemctlError> =
                 match s.NewText with
-                | Some text when save ->
-                    try
-                        File.WriteAllText(s.File, text, UTF8Encoding false)
-                        Ok()
-                    with
-                    | :? IOException
-                    | :? UnauthorizedAccessException as e -> Error(SaveFailed(s.File, e.Message))
+                | Some text when save -> ReportOutput.text s.File text
                 | _ -> Ok()
 
-            match recorded with
+            match checkedRecording with
             | Error e -> Failed e
             | Ok(source, result) ->
                 match

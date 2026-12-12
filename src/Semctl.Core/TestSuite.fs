@@ -174,10 +174,10 @@ type InlineTable = {
 
 /// Limits on a number. All that are set must hold.
 type Bounds = {
-    Gt: double option
-    Gte: double option
-    Lt: double option
-    Lte: double option
+    Gt: QueryValue option
+    Gte: QueryValue option
+    Lt: QueryValue option
+    Lte: QueryValue option
 } with
 
     member b.IsEmpty = b.Gt.IsNone && b.Gte.IsNone && b.Lt.IsNone && b.Lte.IsNone
@@ -735,7 +735,12 @@ module TestSuite =
 
     let private bounds (what: string) (pairs: (string * Node * Node) list) : Bounds =
         let get key =
-            tryKey key pairs |> Option.map (asNumber $"{what}.{key}")
+            tryKey key pairs
+            |> Option.map (fun n ->
+                match n.Kind with
+                | Scalar(SuiteValue.Int i, _, _) -> QueryValue.Int64 i
+                | Scalar(SuiteValue.Float d, _, _) when Double.IsFinite d -> QueryValue.Double d
+                | _ -> fail n $"{what}.{key} must be a number")
 
         {
             Gt = get "gt"
@@ -954,7 +959,10 @@ module TestSuite =
             Empty = reserved "empty" |> Option.map (asBool "empty")
             Columns =
                 reserved "columns"
-                |> Option.map (fun c -> asList "columns" c |> List.map (asText "a column name"))
+                |> Option.map (fun c ->
+                    match asList "columns" c with
+                    | [] -> fail c "columns needs at least one column name"
+                    | names -> names |> List.map (asText "a column name"))
             Error = reserved "error" |> Option.bind errorExpect
             Table =
                 match reserved "table", reserved "file" with

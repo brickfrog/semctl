@@ -130,11 +130,79 @@ let tests' =
                 t
                 """  - name: large integer
     query: EVALUATE ROW ( "Value", 9007199254740992 )
-    expect: { value: 9007199254740993, tolerance_abs: 0 }
+    expect: { Value: { value: 9007199254740993, tolerance_abs: 0 } }
+  - name: equal integer
+    query: EVALUATE ROW ( "Value", 9007199254740992 )
+    expect: { Value: { value: 9007199254740992, tolerance_abs: 0 } }
 """
             |> ignore
 
-            Expect.equal (outcomes (semctl [ "test"; "run"; path; "--json" ])) [ "large integer", "failed" ] "")
+            let r = semctl [ "test"; "run"; path; "--json" ]
+            Expect.equal (outcomes r) [ "large integer", "failed"; "equal integer", "passed" ] r.Out
+
+            Expect.stringContains
+                (message r "large integer")
+                "9007199254740992, expected 9007199254740993"
+                "the actual mismatch")
+
+        testCase "bounds keep adjacent integers distinct above 2^53" (fun () ->
+            let t, path = setup ()
+            use _ = t
+
+            tests
+                t
+                """  - name: too high
+    expression: 9007199254740993
+    expect: { lte: 9007199254740992 }
+  - name: too low
+    expression: 9007199254740992
+    expect: { gte: 9007199254740993 }
+  - name: higher
+    expression: 9007199254740993
+    expect: { gt: 9007199254740992.0, lte: 9007199254740993 }
+  - name: lower
+    expression: 9007199254740992
+    expect: { lt: 9007199254740993, gte: 9007199254740992 }
+"""
+            |> ignore
+
+            let r = semctl [ "test"; "run"; path; "--json" ]
+
+            Expect.equal
+                (outcomes r)
+                [
+                    "too high", "failed"
+                    "too low", "failed"
+                    "higher", "passed"
+                    "lower", "passed"
+                ]
+                r.Out
+
+            Expect.stringContains
+                (message r "too high")
+                "9007199254740993, expected 9007199254740992 or less"
+                "unrounded")
+
+        testCase "a matching snapshot still checks rows, columns and values" (fun () ->
+            let t, path = setup ()
+            use _ = t
+
+            tests
+                t
+                """  - name: impossible
+    query: EVALUATE ROW("x",1)
+    expect: { snapshot: true, rows: 999, columns: [Missing], x: 42 }
+"""
+            |> ignore
+
+            let snap = semctl [ "test"; "snapshot"; path; "--save" ]
+            Expect.equal snap.Code ExitCode.ok snap.Err
+            let r = semctl [ "test"; "run"; path; "--json" ]
+            Expect.equal (outcomes r) [ "impossible", "failed" ] r.Out
+            let detail = differences r "impossible" |> String.concat " "
+
+            for expected in [ "expected 999"; "no column Missing"; "expected 42" ] do
+                Expect.stringContains detail expected r.Out)
 
         testCase "rename changes the saved reference and preserves its matching string literal" (fun () ->
             let t, path =
@@ -707,6 +775,30 @@ tests:
                 Expect.equal r.Code ExitCode.output r.Err
                 Expect.equal (File.ReadAllBytes path) original "model preserved")
 
+        testCase "a run without a verdict fails in TRX and JUnit even with zero selected tests" (fun () ->
+            let t, path = setup ()
+            use _ = t
+            tests t "  - name: pending\n    measure: Amount\n    pending: true\n" |> ignore
+            let trx, junit = t.Combine "run.trx", t.Combine "run.xml"
+
+            for filter, count in [ "nomatch", 1; "pending", 2 ] do
+                let r =
+                    semctl [ "test"; "run"; path; "--filter"; filter; "--trx"; trx; "--junit"; junit ]
+
+                Expect.equal r.Code ExitCode.findings r.Err
+                let doc = XDocument.Load trx
+
+                let result =
+                    doc.Descendants(doc.Root.Name.Namespace + "ResultSummary") |> Seq.exactlyOne
+
+                Expect.equal (result.Attribute(XName.Get "outcome").Value) "Failed" "TRX"
+                Expect.stringContains result.Value "TEST_NONE_RAN" "run info"
+                let j = XDocument.Load junit
+                Expect.equal (j.Root.Attribute(XName.Get "tests").Value) (string count) "total includes the run error"
+                Expect.equal (j.Root.Attribute(XName.Get "errors").Value) "1" "JUnit"
+                let error = j.Descendants(XName.Get "error") |> Seq.exactlyOne
+                Expect.equal (error.Attribute(XName.Get "type").Value) "TEST_NONE_RAN" "reason")
+
         testCase "an invalid suite stops everything, with file and line" (fun () ->
             let t, path = setup ()
             use _ = t
@@ -734,7 +826,14 @@ tests:
             Expect.equal (invalid.GetProperty("file").GetString()) broken "file"
             Expect.stringContains (invalid.GetProperty("validationErrors").[0].GetString()) ":4:5: unknown key" "error"
             Expect.equal (doc.GetProperty("testSummary").GetProperty("invalidSuites").GetInt32()) 1 "count"
-            Expect.stringStarts j.Err "::error title=TEST_SUITE_INVALID::" "annotation")
+            Expect.stringStarts j.Err "::error title=TEST_SUITE_INVALID::" "annotation"
+            let junit = t.Combine "bad.xml"
+            let r = semctl [ "test"; "run"; path; "--junit"; junit ]
+            Expect.equal r.Code ExitCode.findings r.Err
+            let xml = XDocument.Load junit
+            let cases = xml.Descendants(XName.Get "testcase") |> Seq.length
+            Expect.equal cases 1 "one invalid suite"
+            Expect.equal (xml.Root.Attribute(XName.Get "tests").Value) (string cases) "root includes the invalid suite")
 
         testCase "where suites are looked for; none is an error" (fun () ->
             let t, path = setup ()
@@ -920,6 +1019,96 @@ tests:
                  |> Seq.item 3)
                 "Failed"
                 "strict")
+
+        testCase "variant snapshot cells retain dates, currency and infinities beside strings" (fun () ->
+            let t, path = setup ()
+            use _ = t
+
+            tests
+                t
+                """  - name: mixed
+    query: >
+      EVALUATE SELECTCOLUMNS(Sales,
+        "d", IF(Sales[Id]=1,DATE(2024,1,1),"n/a"),
+        "c", IF(Sales[Id]=1,CURRENCY(1.23),"n/a"),
+        "i", IF(Sales[Id]=1,1/0,"Infinity"))
+    expect: { snapshot: true }
+"""
+            |> ignore
+
+            let snap = semctl [ "test"; "snapshot"; path; "--save" ]
+            Expect.equal snap.Code ExitCode.ok snap.Err
+            let run = semctl [ "test"; "run"; path; "--json" ]
+            Expect.equal (outcomes run) [ "mixed", "passed" ] run.Out)
+
+        testCase "sibling suites cannot overwrite one another's snapshots" (fun () ->
+            let t, path = setup ()
+            use _ = t
+
+            let yaml =
+                tests t "  - name: yaml\n    expression: 1\n    expect: { snapshot: true }\n"
+
+            let other =
+                suite
+                    t
+                    "s.test.json"
+                    """{"data":"../data","tests":[{"name":"json","expression":"2","expect":{"snapshot":true}}]}"""
+
+            let earlier = suite t "a.test.yml" (File.ReadAllText yaml)
+
+            for file in [ yaml; other ] do
+                let dry = semctl [ "test"; "snapshot"; path; file ]
+                Expect.equal dry.Code ExitCode.ok dry.Err
+
+            for files in [ []; [ yaml ]; [ other ] ] do
+                let save = semctl ([ "test"; "snapshot"; path; "--save" ] @ files)
+                Expect.stringContains save.Err "multiple suites" save.Out
+
+                for file in [ earlier; yaml ] do
+                    Expect.isFalse (File.Exists(TestRun.Snapshots.fileOf file)) "no partial save")
+
+        testCase "expected files accept query JSON and quoted typed CSV fields" (fun () ->
+            let t, path = setup ()
+            use _ = t
+
+            let dax =
+                """EVALUATE ROW("n", [Units], "b", TRUE(), "s", "17", "d", CURRENCY(1.25), "txt", "", "nothing", BLANK())"""
+
+            let q = semctl [ "query"; path; "--data"; t.Combine "data"; dax; "--json" ]
+            Expect.equal q.Code ExitCode.ok q.Err
+            suite t "expected.json" q.Out |> ignore
+
+            suite
+                t
+                "expected.csv"
+                "\"n\",\"b\",\"s\",\"d\",\"txt\",\"nothing\"\n\"17\",\"TRUE\",\"17\",\"1.25\",\"\",\n"
+            |> ignore
+
+            tests
+                t
+                $"""  - name: json
+    query: {dax}
+    expect: {{ file: expected.json }}
+  - name: csv
+    query: {dax}
+    expect: {{ file: expected.csv }}
+"""
+            |> ignore
+
+            let run () =
+                semctl [ "test"; "run"; path; "--json" ]
+
+            let r = run ()
+            Expect.equal (outcomes r) [ "json", "passed"; "csv", "passed" ] r.Out
+
+            for invalid in
+                [
+                    """{"results":[]}"""
+                    """{"results":[{},{}]}"""
+                    """{"results":[{"columns":[],"rows":[],"truncated":true}]}"""
+                ] do
+                suite t "expected.json" invalid |> ignore
+                Expect.equal (outcomes (run ())) [ "json", "error"; "csv", "passed" ] invalid)
 
         testCase "snapshots: a dry run, a recording, a regression, a refresh" (fun () ->
             let t, path = setup ()

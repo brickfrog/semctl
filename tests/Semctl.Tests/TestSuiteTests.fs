@@ -154,8 +154,8 @@ tests:
             Expect.equal t.[0].Body (TestBody.Scalar "[Total [EUR]]]") "a measure name is escaped"
             Expect.equal (value t.[0]).Value (Some(SuiteValue.Float 12.5)) "value"
             Expect.equal t.[1].Body (TestBody.Scalar "[A] + [B]") "expression"
-            Expect.equal (value t.[1]).Bounds.Gte (Some 0.0) "gte"
-            Expect.equal (value t.[1]).Bounds.Lt (Some 10.0) "lt"
+            Expect.equal (value t.[1]).Bounds.Gte (Some(QueryValue.Int64 0L)) "gte"
+            Expect.equal (value t.[1]).Bounds.Lt (Some(QueryValue.Int64 10L)) "lt"
             Expect.equal (value t.[1]).Tolerance { Relative = None; Absolute = Some 0.5 } "tolerance_abs"
             Expect.equal t.[2].Body (TestBody.Assert "[A] = [B]") "assert"
             Expect.equal t.[3].Skip (Some "pending") "pending"
@@ -343,6 +343,15 @@ test:
 """,
                 4,
                 "expect has no assertion"
+
+                "empty columns",
+                """tests:
+  - name: t
+    query: EVALUATE x
+    expect: { columns: [] }
+""",
+                4,
+                "columns needs at least one column name"
 
                 "an empty expected value",
                 """tests:
