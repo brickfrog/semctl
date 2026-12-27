@@ -2,7 +2,6 @@ module Semctl.Cli.TranslationsCommand
 
 open System
 open System.IO
-open System.Text
 open Argu
 open Semctl
 open Semctl.Cli.Common
@@ -102,7 +101,9 @@ let private export (ctx: Ctx) (args: ParseResults<ExportArgs>) =
     | Translations.Format.Csv, None when ctx.Json ->
         UsageError "--json writes the rows as JSON; to write CSV with a JSON summary, pass --output <file>"
     | format, output ->
-        match ModelIO.loadPath (args.GetResult ExportArgs.Model) with
+        let model = args.GetResult ExportArgs.Model
+
+        match ModelIO.loadPath model with
         | Error e -> Failed e
         | Ok(_, db) ->
             let opts: Translations.ExportOptions = {
@@ -126,47 +127,40 @@ let private export (ctx: Ctx) (args: ParseResults<ExportArgs>) =
                         + "(e.g. culture:da-DK), or import with --create-cultures"
                     )
 
+                let body =
+                    if args.Contains ExportArgs.Bom then
+                        "\uFEFF" + text
+                    else
+                        text
+
                 match output with
                 | None ->
-                    if args.Contains ExportArgs.Bom then
-                        ctx.Out.Write("﻿")
-
-                    ctx.Out.Write(text)
+                    ctx.Out.Write(body)
                     Done
                 | Some path ->
                     let full = Path.GetFullPath path
 
-                    if File.Exists full && not (args.Contains ExportArgs.Force) then
-                        Failed(DestinationNotEmpty full)
-                    else
-                        let written =
-                            try
-                                File.WriteAllText(full, text, UTF8Encoding(args.Contains ExportArgs.Bom))
-                                Ok()
-                            with e ->
-                                Error(SaveFailed(full, e.Message))
+                    match ReportOutput.exportText model (args.Contains ExportArgs.Force) full body with
+                    | Error e -> Failed e
+                    | Ok() ->
+                        if ctx.Json then
+                            writeJson
+                                ctx.Out
+                                (obj [
+                                    "command", str "translations export"
+                                    "format", str (Translations.Format.token format)
+                                    "path", str full
+                                    "rows", num rows.Length
+                                    "translated",
+                                    num (rows |> List.filter (fun r -> r.Translation <> "") |> List.length)
+                                    "cultures", arr (cultures |> List.map str)
+                                ])
+                        else
+                            let n = if rows.Length = 1 then "1 row" else $"{rows.Length} rows"
+                            let names = String.concat ", " cultures
+                            ctx.Err.WriteLine($"Wrote {n} ({names})  {full}")
 
-                        match written with
-                        | Error e -> Failed e
-                        | Ok() ->
-                            if ctx.Json then
-                                writeJson
-                                    ctx.Out
-                                    (obj [
-                                        "command", str "translations export"
-                                        "format", str (Translations.Format.token format)
-                                        "path", str full
-                                        "rows", num rows.Length
-                                        "translated",
-                                        num (rows |> List.filter (fun r -> r.Translation <> "") |> List.length)
-                                        "cultures", arr (cultures |> List.map str)
-                                    ])
-                            else
-                                let n = if rows.Length = 1 then "1 row" else $"{rows.Length} rows"
-                                let names = String.concat ", " cultures
-                                ctx.Err.WriteLine($"Wrote {n} ({names})  {full}")
-
-                            Done
+                        Done
 
 let private import (ctx: Ctx) (args: ParseResults<ImportArgs>) =
     let model, file = args.GetResult ImportArgs.Target

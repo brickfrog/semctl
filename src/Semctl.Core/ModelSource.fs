@@ -79,9 +79,16 @@ module ModelSource =
 
         go (DirectoryInfo start) 0
 
-    let private fromSemanticModelFolder (dir: string) : Result<ModelSource, SemctlError> =
+    let private fromSemanticModelFolder onInput (dir: string) : Result<ModelSource, SemctlError> =
         let definition = Path.Combine(dir, Pbip.definitionFolderName)
         let modelBim = Path.Combine(dir, Pbip.modelBimFileName)
+
+        // A report may be retargeted before the new model exists. Keep the files that
+        // determine the format observable even when there is no source to return yet.
+        onInput modelBim
+
+        for marker in tmdlRootMarkers do
+            onInput (Path.Combine(definition, marker))
 
         match isTmdlRoot definition, File.Exists modelBim with
         | true, true -> Error(AmbiguousModel(dir, [ definition; modelBim ]))
@@ -95,27 +102,30 @@ module ModelSource =
                 )
             )
 
-    let private fromSemanticModelFolders (origin: string) (dirs: string list) =
+    let private fromSemanticModelFolders onInput (origin: string) (dirs: string list) =
         match dirs with
-        | [ one ] -> fromSemanticModelFolder one
+        | [ one ] -> fromSemanticModelFolder onInput one
         | [] -> Error(InvalidPbip(origin, "references no semantic model"))
         | many -> Error(AmbiguousModel(origin, many))
 
-    let private fromPbip (file: string) =
-        Pbip.semanticModelsOfPbip file |> Result.bind (fromSemanticModelFolders file)
+    let private fromPbip onInput (file: string) =
+        Pbip.semanticModelsOfPbipWith onInput file
+        |> Result.bind (fromSemanticModelFolders onInput file)
 
-    let private fromReportFolder (dir: string) =
-        Pbip.semanticModelOfReport dir
+    let private fromReportFolder onInput (dir: string) =
+        Pbip.semanticModelOfReportWith onInput dir
         |> Result.bind (fun sm ->
-            if Directory.Exists sm then
-                fromSemanticModelFolder sm
-            else
-                Error(InvalidPbip(dir, $"referenced semantic model folder does not exist: {sm}")))
+            match fromSemanticModelFolder onInput sm with
+            | Error _ when not (Directory.Exists sm) ->
+                Error(InvalidPbip(dir, $"referenced semantic model folder does not exist: {sm}"))
+            | result -> result)
 
     /// Look one level down: a PBIP project root holding one .pbip / one .SemanticModel.
-    let private fromProjectRoot (dir: string) =
+    let private fromProjectRoot onInput (dir: string) =
+        let children = Directory.GetDirectories dir
+
         let semanticModels =
-            Directory.GetDirectories dir
+            children
             |> Array.filter Pbip.isSemanticModelFolder
             |> Array.sort
             |> List.ofArray
@@ -125,8 +135,19 @@ module ModelSource =
         let bims = Directory.GetFiles(dir, "*.bim") |> Array.sort |> List.ofArray
 
         match semanticModels, pbips, bims with
-        | [ sm ], _, [] -> fromSemanticModelFolder sm
-        | [], [ pbip ], [] -> fromPbip pbip
+        | [ sm ], _, [] ->
+            // The model is unambiguous even without opening the project's links. They still
+            // belong to the input directory and must not become report destinations.
+            pbips |> List.iter onInput
+
+            for child in children do
+                let link = Path.Combine(child, Pbip.pbirFileName)
+
+                if File.Exists link then
+                    onInput link
+
+            fromSemanticModelFolder onInput sm
+        | [], [ pbip ], [] -> fromPbip onInput pbip
         | [], [], [ b ] -> bim b
         | [], [], [] ->
             Error(
@@ -137,7 +158,7 @@ module ModelSource =
             )
         | sms, _, bs -> Error(AmbiguousModel(dir, sms @ bs))
 
-    let private resolveLocal (input: string) : Result<ModelSource, SemctlError> =
+    let private resolveLocal onInput (input: string) : Result<ModelSource, SemctlError> =
         if String.IsNullOrWhiteSpace input then
             Error(PathNotFound "\"\" (an empty path)")
         else
@@ -150,11 +171,11 @@ module ModelSource =
                 if hasExt ".bim" full then
                     bim full
                 elif hasExt ".pbip" full then
-                    fromPbip full
+                    fromPbip onInput full
                 elif hasExt ".pbism" full then
-                    fromSemanticModelFolder dir
+                    fromSemanticModelFolder onInput dir
                 elif hasExt ".pbir" full then
-                    fromReportFolder dir
+                    fromReportFolder onInput dir
                 elif
                     String.Equals(
                         Path.GetFileName full,
@@ -172,26 +193,20 @@ module ModelSource =
                     Error(UnrecognizedModel(full, "unsupported file type"))
             elif Directory.Exists full then
                 if Pbip.isSemanticModelFolder full then
-                    fromSemanticModelFolder full
+                    fromSemanticModelFolder onInput full
                 elif isTmdlRoot full then
                     tmdl full
                 elif FolderFormat.isFolder full then
                     databaseJson full
                 elif File.Exists(Path.Combine(full, Pbip.pbirFileName)) then
-                    fromReportFolder full
+                    fromReportFolder onInput full
                 else
-                    fromProjectRoot full
+                    fromProjectRoot onInput full
             else
                 Error(PathNotFound full)
 
-    /// Work out what model a user-supplied path refers to. Accepts:
-    /// a .bim file; a TMDL folder (or any .tmdl file inside one); a folder with database.json (or that
-    /// file); a PBIP "X.SemanticModel" folder or
-    /// its definition.pbism; a .pbip file; a "X.Report" folder or its definition.pbir; or a project
-    /// folder containing exactly one of those.
-    /// A remote model (`xmla:...`) is refused here: only commands that open a connection load one,
-    /// and they do so before coming here.
-    let resolve (input: string) : Result<ModelSource, SemctlError> =
+    /// Like resolve, reporting project and report links and the files used to locate their model.
+    let resolveWithLinks (onInput: string -> unit) (input: string) : Result<ModelSource, SemctlError> =
         if XmlaAddress.isRemote input then
             Error(
                 RemoteSourceUnsupported(
@@ -200,7 +215,16 @@ module ModelSource =
                 )
             )
         else
-            resolveLocal input
+            resolveLocal onInput input
+
+    /// Work out what model a user-supplied path refers to. Accepts:
+    /// a .bim file; a TMDL folder (or any .tmdl file inside one); a folder with database.json (or that
+    /// file); a PBIP "X.SemanticModel" folder or
+    /// its definition.pbism; a .pbip file; a "X.Report" folder or its definition.pbir; or a project
+    /// folder containing exactly one of those.
+    /// A remote model (`xmla:...`) is refused here: only commands that open a connection load one,
+    /// and they do so before coming here.
+    let resolve input = resolveWithLinks ignore input
 
     /// The source describing a remote model (nothing is contacted).
     let remote (address: XmlaAddress) : ModelSource = {

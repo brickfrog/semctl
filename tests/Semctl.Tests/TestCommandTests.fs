@@ -122,6 +122,27 @@ let private remote = $"xmla:{workspace};Test"
 [<Tests>]
 let tests' =
     testList "CLI test" [
+        testCase "an expected not-supported error must also match its message" (fun () ->
+            let t, path = setup ()
+            use _ = t
+
+            tests
+                t
+                """  - name: right refusal
+    measure: Label
+    expect: { error: { code: not-supported, message: pathitem } }
+  - name: wrong refusal
+    measure: Label
+    expect: { error: { code: not-supported, message: ABSENT_FUNCTION } }
+"""
+            |> ignore
+
+            let r = semctl [ "test"; "run"; path; "--json" ]
+            Expect.equal r.Code ExitCode.findings r.Out
+            Expect.equal (outcomes r) [ "right refusal", "passed"; "wrong refusal", "failed" ] "both fields checked"
+            Expect.stringContains (message r "wrong refusal") "ABSENT_FUNCTION" "expected message"
+            Expect.stringContains (message r "wrong refusal") "PATHITEM" "actual message")
+
         testCase "zero tolerance distinguishes adjacent large integers" (fun () ->
             let t, path = setup ()
             use _ = t
@@ -774,6 +795,75 @@ tests:
                 let r = semctl args
                 Expect.equal r.Code ExitCode.output r.Err
                 Expect.equal (File.ReadAllBytes path) original "model preserved")
+
+        testCase
+            "invalid suites still protect their external inputs and missing references from forced reports"
+            (fun () ->
+                let t, model = setup ()
+                use _ = t
+                let query, expected = t.Combine "query.dax", t.Combine "missing.csv"
+                let dax = "EVALUATE ROW (\"K\", 1)"
+                write query dax
+
+                let suite =
+                    tests t "  - name: example\n    query_file: ../query.dax\n    expect: { file: ../missing.csv }\n"
+
+                let first = t.Combine "results.trx"
+
+                for path in
+                    [
+                        query
+                        expected
+                        t.Combine("data", "Future.json")
+                        t.Combine(".sm-tests", "future.test.yml")
+                    ] do
+                    let r = semctl [ "test"; "run"; model; "--trx"; first; "--junit"; path; "--force" ]
+                    Expect.equal r.Code ExitCode.output (path + r.Err)
+                    Expect.isFalse (File.Exists first) "preflight runs before the first write"
+                    Expect.equal (File.ReadAllText query) dax "external DAX left intact"
+                    Expect.isFalse (File.Exists expected) "missing expectation not created as a report"
+                    Expect.isTrue (File.Exists suite) "suite left intact"
+
+                // The parser will fail on the first read. It must have recorded the remaining paths by then.
+                write
+                    suite
+                    """tests:
+  - name: broken
+    query_file: ../absent.dax
+    data: ../local
+    expect: { file: ../expected.csv }
+"""
+
+                for path in
+                    [
+                        t.Combine "expected.csv"
+                        t.Combine("local", "Sales.csv")
+                        t.Combine(".sm-tests", "s.snapshot.json")
+                    ] do
+                    write path "keep me"
+                    let r = semctl [ "test"; "run"; model; "--trx"; path; "--force" ]
+                    Expect.equal r.Code ExitCode.output (path + r.Err)
+                    Expect.equal (File.ReadAllText path) "keep me" path)
+
+        testCase "snapshot recording protects an expected file shared with another suite" (fun () ->
+            let t, model = setup ()
+            use _ = t
+
+            tests t "  - name: record\n    measure: Amount\n    expect: { snapshot: true }\n"
+            |> ignore
+
+            let expected = t.Combine(".sm-tests", "s.snapshot.json")
+            let original = """{"snapshots":{}}"""
+            write expected original
+
+            let reader =
+                "tests:\n  - name: reader\n    query: EVALUATE ROW (\"K\", 1)\n    expect: { file: s.snapshot.json }\n"
+
+            suite t "another.test.yml" reader |> ignore
+
+            let r = semctl [ "test"; "snapshot"; model; "--save" ]
+            Expect.equal r.Code ExitCode.output r.Err
+            Expect.equal (File.ReadAllText expected) original "the expected file is still intact")
 
         testCase "a run without a verdict fails in TRX and JUnit even with zero selected tests" (fun () ->
             let t, path = setup ()

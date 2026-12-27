@@ -21,7 +21,7 @@ open Semctl.Tests.CliHarness
 let private patience = TimeSpan.FromSeconds 20.0
 
 /// A watch running on a thread of its own, with what it wrote and the exit code of each run.
-type private Watching(options: Watch.Options, scope: Watch.Scope, json: bool, command: Ctx -> Outcome) =
+type private Watching private (json: bool, run: Watch.Changes -> CancellationToken -> (int -> unit) -> Ctx -> Outcome) =
     let out = new StringWriter()
     let err = new StringWriter()
     let runs = new SemaphoreSlim(0)
@@ -40,16 +40,22 @@ type private Watching(options: Watch.Options, scope: Watch.Scope, json: bool, co
 
     let task =
         Task.Run(fun () ->
-            Watch.runWithChanges
+            run
                 changes
-                options
                 stop.Token
                 (fun code ->
                     codes.Enqueue code
                     runs.Release() |> ignore)
-                ctx
-                scope
-                command)
+                ctx)
+
+    new(options, scope, json, command) =
+        new Watching(
+            json,
+            fun changes token onRun ctx -> Watch.runWithChanges changes options token onRun ctx scope command
+        )
+
+    new(options, model, outputs, command: Ctx -> CommandInputs -> Outcome) =
+        new Watching(true, fun _ token onRun ctx -> Watch.runWithInputs options token onRun ctx model outputs command)
 
     member _.Changes = changes
 
@@ -111,7 +117,7 @@ let tests =
 
             let scope = {
                 Watch.Scope.empty with
-                    Folders = [ folder ]
+                    Folders = [ folder, InputDirectory.Model Tmdl ]
                     Files = [ Path.Combine(Path.GetTempPath(), "semctl-watch-scope", "rules.json") ]
                     Exclude = [ Path.Combine(folder, "results.trx") ]
             }
@@ -166,6 +172,50 @@ let tests =
 
             testCase "the command's own outputs"
             <| fun () -> Expect.isFalse (Watch.concerns scope (at [ "results.trx" ])) ""
+
+            testCase "report writes inside watched folders are ignored from creation through rename"
+            <| fun () ->
+                use t = new TempDir()
+                let report = t.Combine "results.trx"
+
+                let watched =
+                    Watch.Scope.ofLocal (Set.singleton (LocalInput.Directory(t.Path, InputDirectory.Model Tmdl))) [
+                        report
+                    ]
+
+                let mutable paths = [||]
+
+                let written =
+                    ReportOutput.write report (fun stream ->
+                        stream.WriteByte 1uy
+                        paths <- Directory.GetFiles t.Path)
+
+                Expect.isOk written "report written"
+                Expect.isTrue (File.Exists report) "final file"
+                Expect.isNonEmpty paths "observed the write"
+
+                for path in Array.append paths [| report |] do
+                    Expect.isFalse (Watch.concerns watched path) path
+
+            testCase "watch ignores an output reached through a different alias of the same folder"
+            <| fun () ->
+                if not (OperatingSystem.IsWindows()) then
+                    use t = new TempDir()
+                    let folder, alias = t.Combine "model", t.Combine "alias"
+                    Directory.CreateDirectory folder |> ignore
+                    Directory.CreateSymbolicLink(alias, folder) |> ignore
+
+                    for root, destination in [ folder, alias; alias, folder ] do
+                        let output = Path.Combine(destination, "issues.tmdl")
+
+                        let watched =
+                            Watch.Scope.ofLocal (Set.singleton (LocalInput.Directory(root, InputDirectory.Model Tmdl))) [
+                                output
+                            ]
+
+                        let observed = Path.Combine(root, "issues.tmdl")
+                        Expect.isFalse (Watch.concerns watched observed) observed
+                        Expect.isTrue (Watch.concerns watched (Path.Combine(root, "model.tmdl"))) "model still watched"
         ]
 
         testList "a model's scope" [
@@ -187,16 +237,23 @@ let tests =
                 let root = tmdlModel t
 
                 match Watch.Scope.ofModel root with
-                | Ok scope -> Expect.equal scope.Folders [ Path.GetFullPath root ] ""
+                | Ok scope -> Expect.equal scope.Folders [ Path.GetFullPath root, InputDirectory.Model Tmdl ] ""
                 | Error e -> failtestf "%A" e
 
-            testCase "a .pbip project is its semantic model folder, not the report"
+            testCase "a .pbip project covers the semantic model and the links used to find it"
             <| fun () ->
                 use t = new TempDir()
                 let sm = writePbipProject t.Path "Sales"
 
-                match Watch.Scope.ofModel (t.Combine "Sales.pbip") with
-                | Ok scope -> Expect.equal scope.Folders [ Path.GetFullPath sm ] ""
+                let project = t.Combine "Sales.pbip"
+
+                match Watch.Scope.ofModel project with
+                | Ok scope ->
+                    Expect.isTrue (Watch.concerns scope project) "project file"
+                    Expect.isTrue (Watch.concerns scope (t.Combine("Sales.Report", "definition.pbir"))) "report link"
+                    Expect.isFalse (Watch.concerns scope (t.Combine("Sales.Report", "report.json"))) "report layout"
+                    Expect.isTrue (Watch.concerns scope (Path.Combine(sm, "definition.pbism"))) "model metadata"
+                    Expect.isTrue (Watch.concerns scope (Path.Combine(sm, "definition", "model.tmdl"))) "model"
                 | Error e -> failtestf "%A" e
 
             testCase "a server model has no files to watch"
@@ -204,6 +261,69 @@ let tests =
                 match Watch.modelScope "xmla:localhost;Sales" with
                 | Error(RemoteSourceUnsupported _) -> ()
                 | other -> failtestf "expected remote-source-unsupported, got %A" other
+        ]
+
+        testList "shared input discovery" [
+            testCase "directory rules agree for change events, polling and future report destinations"
+            <| fun () ->
+                use t = new TempDir()
+                let root = tmdlModel t
+                let suites, data = t.Combine ".sm-tests", t.Combine "data"
+
+                for path, included in
+                    [
+                        Path.Combine(root, "tables", "New.tmdl"), true
+                        Path.Combine(root, "notes.json"), false
+                        Path.Combine(suites, "sub", "new.test.YML"), true
+                        Path.Combine(suites, "unrelated.json"), false
+                        Path.Combine(data, "Table.CSV"), true
+                        Path.Combine(data, "Table.json"), true
+                        Path.Combine(data, "sub", "Other.csv"), false
+                        Path.Combine(data, "notes.txt"), false
+                    ] do
+                    let inputs = CommandInputs([ root ], [ Some path ])
+                    inputs.Suites suites
+                    inputs.Fixtures data
+                    let scope = Watch.Scope.ofLocal inputs.Local []
+                    Expect.equal (Watch.concerns scope path) included path
+                    Expect.equal (ReportOutput.checkInputs inputs |> Result.isError) included $"new destination {path}"
+                    write path "test"
+                    Expect.equal (Watch.snapshot scope |> Map.containsKey path) included $"poll {path}"
+                    Expect.equal (ReportOutput.checkInputs inputs |> Result.isError) included $"existing {path}"
+
+            testCase "a suite contributes relative files and both levels of fixture directories"
+            <| fun () ->
+                use t = new TempDir()
+                let suite = t.Combine("specs", "s.test.yaml")
+                let query, expected = t.Combine "query.dax", t.Combine "expected.csv"
+                write query "EVALUATE ROW (\"K\", 1)"
+                write expected "K\n1\n"
+
+                write
+                    suite
+                    """data: ../default
+tests:
+  - name: example
+    data: ../local
+    query_file: ../query.dax
+    expect: { file: ../expected.csv }
+"""
+
+                for path in
+                    [
+                        suite
+                        query
+                        expected
+                        t.Combine("default", "a.csv")
+                        t.Combine("local", "b.json")
+                    ] do
+                    let inputs = CommandInputs([], [ Some path ])
+
+                    TestSuite.loadWith inputs.File inputs.Fixtures suite
+                    |> fun result -> Expect.isOk result "valid suite"
+
+                    Expect.isTrue (Watch.concerns (Watch.Scope.ofLocal inputs.Local []) path) path
+                    Expect.isError (ReportOutput.checkInputs inputs) path
         ]
 
         testList "JSON Lines" [
@@ -351,6 +471,33 @@ let tests =
                     touch (Path.Combine(root, "model.tmdl"))
                     expectRun w "after the save")
 
+            testCase "FileSystemWatcher alone follows a discovered project config under .semctl"
+            <| fun () ->
+                use t = new TempDir()
+                let model, rules = t.Combine "Sales.bim", t.Combine(".semctl", "bpa.json")
+                let db = sampleDatabase ()
+                write model (JsonSerializer.SerializeDatabase db)
+                write rules "[]"
+
+                let opts = {
+                    Bpa.RuleOptions.defaults with
+                        BuiltIn = false
+                }
+
+                let run _ (inputs: CommandInputs) =
+                    match
+                        inputs.Resolve model
+                        |> Result.bind (fun source -> Bpa.collectRulesWith inputs.File source db opts)
+                    with
+                    | Ok _ -> Done
+                    | Error e -> Failed e
+
+                use w = new Watching({ quiet with UseWatcher = true }, model, [], run)
+                expectRun w "initial discovery"
+                touch rules
+                expectRun w "discovered file changed"
+                Expect.isTrue (w.Codes |> List.forall ((=) ExitCode.ok)) "rule collection succeeds"
+
             testCase "polling alone: saving a file runs again"
             <| fun () ->
                 watchModel
@@ -365,6 +512,118 @@ let tests =
             // Counting runs, or their absence, is left to polling, which is deterministic: a file system
             // watcher may report a change late or twice (macOS FSEvents batches events), and that only
             // ever means a harmless extra run.
+            let polling = {
+                quiet with
+                    Poll = Some(TimeSpan.FromMilliseconds 75.0)
+            }
+
+            testCase "a changed suite drops its old reference and recovers when the new query appears"
+            <| fun () ->
+                use t = new TempDir()
+                let model = tmdlModel t
+
+                let suite, oldFile, newFile =
+                    t.Combine "s.test.yaml", t.Combine "old.dax", t.Combine "new.dax"
+
+                let pointAt name =
+                    write suite $"tests:\n  - name: example\n    query_file: {name}\n    expect: {{ rows: 1 }}\n"
+
+                write oldFile "EVALUATE ROW (\"K\", 1)"
+                pointAt "old.dax"
+
+                let run _ (inputs: CommandInputs) =
+                    match TestSuite.loadWith inputs.File inputs.Fixtures suite with
+                    | Ok _ -> Done
+                    | Error _ -> DoneWith ExitCode.input
+
+                use w = new Watching(polling, model, [], run)
+                expectRun w "initial suite"
+                pointAt "new.dax"
+                expectRun w "changed suite"
+                touch oldFile
+                expectNoRun w (TimeSpan.FromMilliseconds 500.0) "old query no longer read"
+                write newFile "EVALUATE ROW (\"K\", 2)"
+                expectRun w "missing query created"
+                touch newFile
+                expectRun w "new query edited"
+                Expect.equal w.Codes [ ExitCode.ok; ExitCode.input; ExitCode.ok; ExitCode.ok ] "repair"
+
+            testCase "a new dependency edited before its watcher starts causes one more run"
+            <| fun () ->
+                use t = new TempDir()
+                let model, query = tmdlModel t, t.Combine "q.dax"
+                write query "before"
+
+                let run _ (inputs: CommandInputs) =
+                    inputs.File query
+
+                    if File.ReadAllText query = "before" then
+                        write query "after the read"
+
+                    Done
+
+                use w = new Watching(quiet, model, [], run)
+                expectRun w "first read"
+                expectRun w "change during discovery"
+                expectNoRun w (TimeSpan.FromMilliseconds 350.0) "already current"
+
+            testCase "replacing a polling scope retains an edit to an existing input during the run"
+            <| fun () ->
+                use t = new TempDir()
+                let model, file, extra = tmdlModel t, t.Combine "rules.json", t.Combine "extra.json"
+                write file "first"
+
+                let run _ (inputs: CommandInputs) =
+                    inputs.File file
+
+                    match File.ReadAllText file with
+                    | "first" -> ()
+                    | "second" ->
+                        inputs.File extra
+                        write file "third"
+                    | _ -> inputs.File extra
+
+                    Done
+
+                use w = new Watching(polling, model, [], run)
+                expectRun w "initial subscription"
+                write file "second"
+                expectRun w "the run that discovers another file"
+                expectRun w "the change before the next poll"
+                expectNoRun w (TimeSpan.FromMilliseconds 350.0) "only one follow-up"
+
+            testCase "relinking a PBIP through a broken intermediate state switches the watched model"
+            <| fun () ->
+                use t = new TempDir()
+                let original = writePbipProject t.Path "Sales"
+                let replacement = t.Combine "Other.SemanticModel"
+
+                let project, link =
+                    t.Combine "Sales.pbip", t.Combine("Sales.Report", "definition.pbir")
+
+                let run _ (inputs: CommandInputs) =
+                    match inputs.Resolve project with
+                    | Ok _ -> Done
+                    | Error e -> Failed e
+
+                use w = new Watching(polling, project, [], run)
+                expectRun w "initial project"
+                write link "{"
+                expectRun w "broken report link"
+                write link (pbirByPath "../Other.SemanticModel")
+                expectRun w "new model not yet available"
+                writePbipProject t.Path "Other" |> ignore
+                expectRun w "new model created without another link edit"
+                touch (Path.Combine(original, "definition", "model.tmdl"))
+                expectNoRun w (TimeSpan.FromMilliseconds 500.0) "old model"
+                touch (Path.Combine(replacement, "definition", "model.tmdl"))
+                expectRun w "new model"
+
+                Expect.equal
+                    w.Codes
+                    [ ExitCode.ok; ExitCode.input; ExitCode.input; ExitCode.ok; ExitCode.ok ]
+                    "model resolution"
+
             testCase "an editor's save-rename runs once"
             <| fun () ->
                 watchModel
@@ -449,8 +708,9 @@ let tests =
 
             testCase "test run with a server model: refused"
             <| fun () ->
-                let r = semctl [ "test"; "run"; "xmla:localhost;Sales"; "--watch" ]
-                Expect.equal r.Code ExitCode.input r.Err
+                for extra in [ []; [ "--data"; "fixtures" ] ] do
+                    let r = semctl ([ "test"; "run"; "xmla:localhost;Sales"; "--watch" ] @ extra)
+                    Expect.equal r.Code ExitCode.input r.Err
 
             testCase "--watch is in each command's help"
             <| fun () ->

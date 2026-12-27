@@ -4,7 +4,6 @@ module Semctl.Cli.ScriptCommand
 
 open System
 open System.IO
-open System.Text
 open Argu
 open Semctl
 open Semctl.Cli.Output
@@ -62,8 +61,6 @@ type Args =
             | Apply _ ->
                 "create or update the objects a DAX script defines; others are left alone (dry run unless --save)."
 
-let private utf8 = UTF8Encoding(false)
-
 let private export (ctx: Ctx) (args: ParseResults<ExportArgs>) =
     match args.GetResult ExportArgs.Targets, parseKindsWith (args.GetResults ExportArgs.Kind) with
     | [], _ -> UsageError "expected the model"
@@ -94,13 +91,7 @@ let private export (ctx: Ctx) (args: ParseResults<ExportArgs>) =
                 let written =
                     match output with
                     | None -> Ok()
-                    | Some path when File.Exists path && not (args.Contains ExportArgs.Force) ->
-                        Error(DestinationNotEmpty(Path.GetFullPath path))
-                    | Some path ->
-                        try
-                            File.WriteAllText(path, exported.Text, utf8) |> Ok
-                        with e ->
-                            Error(SaveFailed(path, e.Message))
+                    | Some path -> ReportOutput.exportText model (args.Contains ExportArgs.Force) path exported.Text
 
                 match written with
                 | Error e -> Failed e

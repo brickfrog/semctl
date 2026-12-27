@@ -119,7 +119,10 @@ let run (ctx: Ctx) (args: ParseResults<Args>) (input: TextReader option) : Outco
             let audit =
                 match args.TryGetResult Args.Audit_Log with
                 | None -> Ok None
-                | Some path -> openAudit path |> Result.map Some
+                | Some path ->
+                    ReportOutput.check [ model ] (Option.toList (args.TryGetResult Args.Data)) [ Some path ]
+                    |> Result.bind (fun () -> openAudit path)
+                    |> Result.map Some
 
             match audit with
             | Error e -> Failed e

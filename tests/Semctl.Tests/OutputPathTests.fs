@@ -1,5 +1,4 @@
-/// `--format bim` to a path without .bim: init, convert and data embed add the extension, so sm
-/// can read what it wrote (it tells a .bim file by its extension).
+/// Output paths, including protection against accidentally writing to the input model.
 module Semctl.Tests.OutputPathTests
 
 open System.IO
@@ -12,6 +11,41 @@ open Semctl.Cli.Common
 let private outputPath (r: Run) =
     let doc = json r
     doc.GetProperty("output").GetProperty("path").GetString()
+
+[<Tests>]
+let protection =
+    testList "model output safety" [
+        for command in [ "script"; "translations"; "mcp"; "interactive" ] do
+            testCase $"{command} refuses to write over the loaded model"
+            <| fun () ->
+                use t = project ()
+                let file = t.Combine("Sales.SemanticModel", "definition", "tables", "Sales.tmdl")
+                let before = File.ReadAllBytes file
+
+                let args =
+                    match command with
+                    | "mcp" -> [ command; t.Path; "--audit-log"; file ]
+                    | "interactive" -> [ command; t.Path; "--history"; file ]
+                    | _ -> [ command; "export"; t.Path; "--output"; file; "--force" ]
+
+                let run = semctlWithStdin "" args
+                Expect.equal run.Code ExitCode.output run.Err
+                Expect.equal (File.ReadAllBytes file) before "table intact"
+
+        test "MCP refuses to append the audit log to fixture data" {
+            use t = project ()
+            let data = t.Combine "data"
+            let file = Path.Combine(data, "Sales.csv")
+            let original = "Amount\n1\n"
+            write file original
+
+            let run =
+                semctlWithStdin "" [ "mcp"; t.Path; "--allow"; "data-read"; "--data"; data; "--audit-log"; file ]
+
+            Expect.equal run.Code ExitCode.output run.Err
+            Expect.equal (File.ReadAllText file) original "fixture intact"
+        }
+    ]
 
 [<Tests>]
 let tests =

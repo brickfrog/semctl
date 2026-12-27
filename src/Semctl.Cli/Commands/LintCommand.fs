@@ -139,8 +139,7 @@ let private effect (result: Lint.FixResult) : Semctl.Mutation.Effect =
             ]
     }
 
-let run (ctx: Ctx) (args: ParseResults<Args>) =
-    let modelPath = args.GetResult Args.Model
+let private lint (args: ParseResults<Args>) modelPath sarif (ctx: Ctx) (inputs: CommandInputs) =
     let ruleIds = parseList (args.GetResults Args.Rule)
     let fixing = args.Contains Args.Fix
 
@@ -194,17 +193,17 @@ let run (ctx: Ctx) (args: ParseResults<Args>) =
         match opts with
         | Error message -> UsageError message
         | Ok opts ->
-            Mutation.run ctx "lint" opts modelPath (fun db ->
+            Mutation.runWithResolver inputs.Resolve ctx "lint" opts modelPath (fun _ db ->
                 let result =
                     Lint.fix db (fun f -> isSelected selected f && Validate.Severity.atLeast minimum f.Rule.Severity)
 
                 Lint.apply result
-                Ok(effect result))
+                Ok(effect result, []))
     | Ok(selected, minimum, failOn, ci) ->
         let clock = Diagnostics.Stopwatch.StartNew()
 
         let linted =
-            Source.load ctx modelPath
+            Source.loadWith inputs.Resolve ctx modelPath
             |> Result.bind (fun (source, db) ->
                 let findings, ignored = Lint.lintWithIgnored db
                 let findings = findings |> List.filter (isSelected selected)
@@ -218,14 +217,16 @@ let run (ctx: Ctx) (args: ParseResults<Args>) =
                     findings
                     |> List.filter (fun f -> Validate.Severity.atLeast minimum f.Rule.Severity)
 
-                match args.TryGetResult Args.Sarif with
+                match sarif with
                 | Some path ->
                     let ruleSet =
                         Lint.rules
                         |> List.filter (fun r -> selected.IsEmpty || selected.Contains r.Id)
                         |> List.map sarifRule
 
-                    ValidateCommand.writeSarif path modelPath source ruleSet (shown |> List.map toFinding)
+                    ReportOutput.checkInputs inputs
+                    |> Result.bind (fun () ->
+                        ValidateCommand.writeSarif path modelPath source ruleSet (shown |> List.map toFinding))
                     |> Result.map (fun () -> findings, shown, ignored)
                 | None -> Ok(findings, shown, ignored))
 
@@ -248,3 +249,13 @@ let run (ctx: Ctx) (args: ParseResults<Args>) =
                 DoneWith ExitCode.findings
             else
                 Done
+
+let run ctx (args: ParseResults<Args>) =
+    let watch = args.Contains Args.Watch
+
+    if watch && (args.Contains Args.Save || args.Contains Args.Save_To) then
+        UsageError "--watch doesn't combine with --save or --save-to: each run would change the files it watches"
+    else
+        let model = args.GetResult Args.Model
+        let sarif = args.TryGetResult Args.Sarif
+        Watch.command ctx watch model [ sarif ] (lint args model sarif)

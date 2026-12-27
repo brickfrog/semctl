@@ -176,8 +176,7 @@ let private suiteDirectory (model: string) : string =
     if XmlaAddress.isRemote model then
         here
     else
-        let full =
-            Path.GetFullPath(model).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+        let full = Path.TrimEndingDirectorySeparator(Path.GetFullPath model)
 
         let folder =
             if Directory.Exists full then
@@ -200,7 +199,11 @@ type private Suites = {
 
 /// The suites for a command: the paths given, or the default directory (next to the model, else
 /// the current directory's). Finding none is an error: a run that tests nothing must not pass.
-let private findSuites (model: string option) (paths: string list) : Result<Suites, SemctlError> =
+let private findSuites
+    (inputs: CommandInputs)
+    (model: string option)
+    (paths: string list)
+    : Result<Suites, SemctlError> =
     let files =
         match paths with
         | [] ->
@@ -211,7 +214,12 @@ let private findSuites (model: string option) (paths: string list) : Result<Suit
                 | Some m -> [ suiteDirectory m; here ] |> List.distinct
                 | None -> [ here ]
 
-            match candidates |> List.tryFind Directory.Exists with
+            // A missing preferred directory can later take over from the fallback.
+            let exists directory =
+                inputs.Suites directory
+                Directory.Exists directory
+
+            match candidates |> List.tryFind exists with
             | None -> Error(NoTestSuites(String.concat " or " candidates))
             | Some directory ->
                 match TestSuite.discover [ directory ] with
@@ -219,6 +227,12 @@ let private findSuites (model: string option) (paths: string list) : Result<Suit
                 | Ok files -> Ok files
                 | Error missing -> Error(PathNotFound missing)
         | given ->
+            for path in given do
+                if Directory.Exists path then
+                    inputs.Suites path
+                else
+                    inputs.File path
+
             match TestSuite.discover given with
             | Ok [] -> Error(NoTestSuites(String.concat ", " given))
             | Ok files -> Ok files
@@ -226,7 +240,8 @@ let private findSuites (model: string option) (paths: string list) : Result<Suit
 
     files
     |> Result.map (fun files ->
-        let loaded = files |> List.map (fun f -> f, TestSuite.load f)
+        let loaded =
+            files |> List.map (fun f -> f, TestSuite.loadWith inputs.File inputs.Fixtures f)
 
         {
             Valid =
@@ -258,6 +273,7 @@ let private select (filters: string list) (tags: string list) (t: TestCase) =
 /// connection for a server model.
 let private withTarget
     (ctx: Ctx)
+    (inputs: CommandInputs)
     (model: string)
     (data: string option)
     (f: string -> Target -> Result<'T, SemctlError>)
@@ -308,7 +324,7 @@ let private withTarget
                                         (fun own -> Remote.queryOn own d.Name dax None)
                     })))
     else
-        ModelIO.loadPath model
+        Source.loadWith inputs.Resolve ctx model
         |> Result.bind (fun (source, db) -> f source.Path (localTarget db data))
 
 // ---- Results ---------------------------------------------------------------------------------------
@@ -843,7 +859,6 @@ let private finish (ctx: Ctx) (options: ReportOptions) (r: Report) : Outcome =
 /// What `run` and `compare` share on the command line.
 type private Shared = {
     Paths: string list
-    Models: string list
     Data: string list
     Filters: string list
     Tags: string list
@@ -888,6 +903,7 @@ let private reportOptions (s: Shared) : Result<ReportOptions, string> =
 /// everything before a model is loaded or a connection made.
 let private execute
     (ctx: Ctx)
+    (inputs: CommandInputs)
     (command: string)
     (model: string)
     (shared: Shared)
@@ -897,30 +913,17 @@ let private execute
     | Error message -> UsageError message
     | Ok options ->
         let clock = Stopwatch.StartNew()
+        shared.Data |> List.iter inputs.Fixtures
 
         match
             checkReports options
-            |> Result.bind (fun () -> findSuites (Some model) shared.Paths)
+            |> Result.bind (fun () -> findSuites inputs (Some model) shared.Paths)
             |> Result.bind (fun suites ->
-                let inputs = [
-                    yield! shared.Data
-                    yield! List.map fst suites.Invalid
-                    for suite in suites.Valid do
-                        yield suite.File
-                        yield! Option.toList suite.Data
-                        yield Snapshots.fileOf suite.File
+                // A broken suite still owns its recorded snapshots.
+                let files = (suites.Valid |> List.map _.File) @ (suites.Invalid |> List.map fst)
+                files |> List.iter (Snapshots.fileOf >> inputs.File)
 
-                        for test in suite.Tests do
-                            yield! Option.toList test.QueryFile
-                            yield! Option.toList test.Data
-
-                            match test.Expect.Table with
-                            | Some(TableExpect.File file) -> yield file
-                            | _ -> ()
-                ]
-
-                ReportOutput.check shared.Models (List.distinct inputs) [ options.Trx; options.Junit ]
-                |> Result.map (fun () -> suites))
+                ReportOutput.checkInputs inputs |> Result.map (fun () -> suites))
         with
         | Error e -> Failed e
         | Ok suites when not suites.Invalid.IsEmpty ->
@@ -958,35 +961,39 @@ let private execute
 // ---- run -------------------------------------------------------------------------------------------
 
 let private runTests (ctx: Ctx) (args: ParseResults<RunArgs>) =
+    let watch = args.Contains RunArgs.Watch
+
     match args.GetResults RunArgs.Target |> List.concat with
     | [] -> UsageError "expected a model: model files, or xmla:<server>;<database>"
-    | model :: _ when XmlaAddress.isRemote model && args.Contains RunArgs.Data ->
+    | model :: _ when not watch && XmlaAddress.isRemote model && args.Contains RunArgs.Data ->
         UsageError "--data is for model files: a server model is tested on the data it holds"
     | model :: paths ->
         let data = args.TryGetResult RunArgs.Data
+        let trx, junit = args.TryGetResult RunArgs.Trx, args.TryGetResult RunArgs.Junit
 
-        execute
-            ctx
-            "test run"
-            model
-            {
-                Paths = paths
-                Models = [ model ]
-                Data = Option.toList data
-                Filters = parseList (args.GetResults RunArgs.Filter)
-                Tags = parseList (args.GetResults RunArgs.Tag)
-                FailFast = args.Contains RunArgs.Fail_Fast
-                FailOn = args.TryGetResult RunArgs.Fail_On
-                Strict = args.Contains RunArgs.Strict
-                Ci = args.TryGetResult RunArgs.Ci
-                Trx = args.TryGetResult RunArgs.Trx
-                Junit = args.TryGetResult RunArgs.Junit
-                Force = args.Contains RunArgs.Force
-            }
-            (fun options suites ->
-                withTarget ctx model data (fun source target ->
-                    TestRun.run target options suites
-                    |> Result.map (fun results -> source, None, results)))
+        Watch.command ctx watch model [ trx; junit ] (fun ctx inputs ->
+            execute
+                ctx
+                inputs
+                "test run"
+                model
+                {
+                    Paths = paths
+                    Data = Option.toList data
+                    Filters = parseList (args.GetResults RunArgs.Filter)
+                    Tags = parseList (args.GetResults RunArgs.Tag)
+                    FailFast = args.Contains RunArgs.Fail_Fast
+                    FailOn = args.TryGetResult RunArgs.Fail_On
+                    Strict = args.Contains RunArgs.Strict
+                    Ci = args.TryGetResult RunArgs.Ci
+                    Trx = trx
+                    Junit = junit
+                    Force = args.Contains RunArgs.Force
+                }
+                (fun options suites ->
+                    withTarget ctx inputs model data (fun source target ->
+                        TestRun.run target options suites
+                        |> Result.map (fun results -> source, None, results))))
 
 // ---- compare ---------------------------------------------------------------------------------------
 
@@ -1021,13 +1028,18 @@ let private compare (ctx: Ctx) (args: ParseResults<CompareArgs>) =
                     Absolute = absolute
                 }
 
+        let trx, junit =
+            args.TryGetResult CompareArgs.Trx, args.TryGetResult CompareArgs.Junit
+
+        let inputs = CommandInputs([ model; against ], [ trx; junit ])
+
         execute
             ctx
+            inputs
             "test compare"
             model
             {
                 Paths = paths
-                Models = [ model; against ]
                 Data = List.choose id [ data; againstData ]
                 Filters = parseList (args.GetResults CompareArgs.Filter)
                 Tags = parseList (args.GetResults CompareArgs.Tag)
@@ -1035,13 +1047,13 @@ let private compare (ctx: Ctx) (args: ParseResults<CompareArgs>) =
                 FailOn = args.TryGetResult CompareArgs.Fail_On
                 Strict = args.Contains CompareArgs.Strict
                 Ci = args.TryGetResult CompareArgs.Ci
-                Trx = args.TryGetResult CompareArgs.Trx
-                Junit = args.TryGetResult CompareArgs.Junit
+                Trx = trx
+                Junit = junit
                 Force = args.Contains CompareArgs.Force
             }
             (fun options suites ->
-                withTarget ctx model data (fun source a ->
-                    withTarget ctx against againstData (fun other b ->
+                withTarget ctx inputs model data (fun source a ->
+                    withTarget ctx inputs against againstData (fun other b ->
                         TestRun.compare a b tolerance (args.Contains CompareArgs.Types) options suites
                         |> Result.map (fun results -> source, Some other, results))))
 
@@ -1061,7 +1073,11 @@ let private snapshot (ctx: Ctx) (args: ParseResults<SnapshotArgs>) =
             FailFast = false
         }
 
-        match findSuites (Some model) paths with
+        let inputs = CommandInputs([ model ], [])
+        let data = args.TryGetResult SnapshotArgs.Data
+        data |> Option.iter inputs.Fixtures
+
+        match findSuites inputs (Some model) paths with
         | Error e -> Failed e
         | Ok suites when not suites.Invalid.IsEmpty ->
             finish
@@ -1094,12 +1110,12 @@ let private snapshot (ctx: Ctx) (args: ParseResults<SnapshotArgs>) =
                     owners
                     |> resultTraverse Snapshots.checkOwner
                     |> Result.bind (fun _ ->
-                        ReportOutput.check [ model ] [] [ for file in owners -> Some(Snapshots.fileOf file) ])
+                        ReportOutput.checkDestinations inputs (owners |> List.map Snapshots.fileOf))
 
             let checkedRecording =
                 preflight
                 |> Result.bind (fun () ->
-                    withTarget ctx model (args.TryGetResult SnapshotArgs.Data) (fun source target ->
+                    withTarget ctx inputs model data (fun source target ->
                         TestRun.snapshot target options suites.Valid
                         |> Result.map (fun result -> source, result)))
 
@@ -1340,7 +1356,7 @@ let private list (ctx: Ctx) (args: ParseResults<ListArgs>) =
     let chosen =
         select (parseList (args.GetResults ListArgs.Filter)) (parseList (args.GetResults ListArgs.Tag))
 
-    match findSuites None (args.GetResults ListArgs.Paths |> List.concat) with
+    match findSuites (CommandInputs([], [])) None (args.GetResults ListArgs.Paths |> List.concat) with
     | Error e -> Failed e
     | Ok suites ->
         let kind (t: TestCase) =

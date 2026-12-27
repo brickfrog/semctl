@@ -1,4 +1,4 @@
-/// Undo the file operations of an in-place save if a later model or report file fails.
+/// Undo the file operations of a save or export if a later model or report file fails.
 module internal Semctl.SaveJournal
 
 open System

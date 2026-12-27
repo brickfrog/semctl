@@ -180,6 +180,71 @@ let layerTests =
             Expect.equal (effective c "X").Name "a" ""
             Expect.equal (effective c "Y").Name "embedded" ""
 
+        testCase "discovery follows enabled layers, missing candidates and config precedence without fetching twice"
+        <| fun () ->
+            use t = new TempDir()
+            let db = bpaDatabase ()
+            let url = "https://example.org/rules.json"
+            annotate db.Model "BestPracticeAnalyzer_ExternalRuleFiles" $"""["missing.json", "{url}"]"""
+            let source, loaded = saveAndLoad db (t.Combine("repo", "models"))
+            Directory.CreateDirectory(t.Combine("repo", ".git")) |> ignore
+
+            let project, closer =
+                t.Combine("repo", ".semctl", "bpa.json"), t.Combine("repo", "models", ".semctl", "bpa.json")
+
+            let envFile, cliFile = t.Combine "env.json", t.Combine "team,rules.json"
+
+            for file in [ project; envFile; cliFile ] do
+                write file "[]"
+
+            let fetcher = FakeFetcher(fun _ -> Ok "[]")
+
+            let opts = {
+                Bpa.RuleOptions.defaults with
+                    Environment = envOf [ "HOME", t.Combine "home"; "SM_BPA_RULES", envFile ]
+                    Files = [ cliFile ]
+                    AllowExternal = true
+                    Fetch = fetcher.Fetch
+            }
+
+            let discover options =
+                let paths = ResizeArray<string>()
+                let result = Bpa.collectRulesWith paths.Add source loaded options
+                Set.ofSeq paths, result
+
+            let paths, result = discover opts
+            Expect.isOk result "missing model rule and user config are optional"
+            Expect.equal fetcher.Calls [ url ] "one fetch by the normal loader"
+
+            Expect.equal
+                paths
+                (set [
+                    t.Combine("repo", "models", "missing.json")
+                    t.Combine("home", ".config", "semctl", "bpa.json")
+                    closer
+                    project
+                    envFile
+                    cliFile
+                ])
+                "only local files, including candidates whose creation changes the result"
+
+            write closer "invalid"
+            let changed, invalid = discover { opts with ModelRules = false }
+            Expect.isError invalid "invalid nearest config"
+            Expect.isFalse (changed.Contains project) "parent shadowed"
+
+            for path in [ closer; envFile; cliFile ] do
+                Expect.isTrue (changed.Contains path) path
+
+            let disabled, _ =
+                discover {
+                    opts with
+                        ModelRules = false
+                        Config = false
+                }
+
+            Expect.equal disabled (Set.singleton cliFile) "explicit files only"
+
         testCase "files the user names must be valid; the model's own references only warn"
         <| fun () ->
             use t = new TempDir()

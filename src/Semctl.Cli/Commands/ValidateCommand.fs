@@ -227,7 +227,7 @@ let sarifRules: Sarif.Rule list = [
     for id, description in ValidateSemantic.allRules -> Sarif.Rule.simple id description
 ]
 
-/// Write `issues` as SARIF to `path`, located in the model's files.
+/// Write findings after checking the command's full set of destinations.
 let writeSarif
     (path: string)
     (modelPath: string)
@@ -237,12 +237,9 @@ let writeSarif
     =
     let index = SourceLocations.build source
 
-    ReportOutput.check [ modelPath ] [] [ Some path ]
-    |> Result.bind (fun () ->
-        Sarif.write path (Sarif.log (Sarif.rootFor modelPath) rules (Sarif.modelItems index findings) []))
+    Sarif.write path (Sarif.log (Sarif.rootFor modelPath) rules (Sarif.modelItems index findings) [])
 
-let run (ctx: Ctx) (args: ParseResults<Args>) =
-    let modelPath = args.GetResult Args.Model
+let private validate (args: ParseResults<Args>) modelPath sarif (ctx: Ctx) (inputs: CommandInputs) =
     let selected = parseList (args.GetResults Args.Rule)
     let known = ValidateSemantic.allRules |> List.map fst
 
@@ -264,7 +261,7 @@ let run (ctx: Ctx) (args: ParseResults<Args>) =
         let clock = Diagnostics.Stopwatch.StartNew()
 
         let validated =
-            Source.load ctx modelPath
+            Source.loadWith inputs.Resolve ctx modelPath
             |> Result.bind (fun (source, db) ->
                 let g = Deps.build db
 
@@ -278,9 +275,10 @@ let run (ctx: Ctx) (args: ParseResults<Args>) =
                     sarifRules
                     |> List.filter (fun r -> selected.IsEmpty || List.contains r.Id selected)
 
-                match args.TryGetResult Args.Sarif with
+                match sarif with
                 | Some path ->
-                    writeSarif path modelPath source ruleSet (shown |> List.map toFinding)
+                    ReportOutput.checkInputs inputs
+                    |> Result.bind (fun () -> writeSarif path modelPath source ruleSet (shown |> List.map toFinding))
                     |> Result.map (fun () -> g, issues, shown)
                 | None -> Ok(g, issues, shown))
 
@@ -309,3 +307,8 @@ let run (ctx: Ctx) (args: ParseResults<Args>) =
                 DoneWith ExitCode.findings
             else
                 Done
+
+let run ctx (args: ParseResults<Args>) =
+    let model = args.GetResult Args.Model
+    let sarif = args.TryGetResult Args.Sarif
+    Watch.command ctx (args.Contains Args.Watch) model [ sarif ] (validate args model sarif)

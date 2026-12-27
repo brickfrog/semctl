@@ -147,7 +147,12 @@ let rec run
 /// `run`, for edits that also change files next to the model (report files that name its fields).
 /// `edit` gets the model's location. The files are written only when the model is saved in place,
 /// after it; a dry run shows them, and `--save-to` leaves them alone (they point at this model).
-and runWith
+and runWith ctx command opts modelPath edit =
+    runWithResolver ModelSource.resolve ctx command opts modelPath edit
+
+/// Watchable fixes reuse the model selected for this run, including its PBIP links.
+and runWithResolver
+    resolve
     (ctx: Ctx)
     (command: string)
     (opts: Options)
@@ -165,7 +170,7 @@ and runWith
                 )
             )
         else
-            Source.load ctx modelPath
+            Source.loadWith resolve ctx modelPath
 
     match loaded with
     | Error e -> Failed e

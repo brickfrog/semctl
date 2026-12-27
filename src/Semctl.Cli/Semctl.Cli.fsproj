@@ -14,6 +14,7 @@
   <ItemGroup>
     <Compile Include="Output.fs" />
     <Compile Include="Common.fs" />
+    <Compile Include="CommandInputs.fs" />
     <Compile Include="Source.fs" />
     <Compile Include="Connections.fs" />
     <Compile Include="Findings.fs" />
@@ -55,7 +56,6 @@
     <Compile Include="Commands/DataCommand.fs" />
     <Compile Include="Commands/RefreshCommand.fs" />
     <Compile Include="Commands/TestCommand.fs" />
-    <Compile Include="Commands/WatchCommands.fs" />
     <Compile Include="Commands/SchemaCheckCommand.fs" />
     <Compile Include="Commands/CompletionCommand.fs" />
     <Compile Include="Mcp/JsonRpc.fs" />

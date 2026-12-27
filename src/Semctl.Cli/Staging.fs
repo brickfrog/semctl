@@ -1,8 +1,8 @@
 /// A model held in memory with staged, unsaved edits: what `sm mcp` serves and `sm interactive`
 /// edits. One shape for both, so they agree on what "unsaved" means, on the save gate and on
 /// report files:
-///   - every edit is staged whole (a batch, a command): the model is replaced by the edited copy,
-///     and the model as it was goes on an undo stack;
+///   - every edit replaces the model with the edited copy. Interactive sessions keep the previous
+///     model for undo. MCP sessions only need the saved and current versions;
 ///   - report files that a staged rename or move rewrites are staged too (an overlay of path ->
 ///     text), so later edits plan against the staged text and several renames compose; nothing is
 ///     written until `save`, which writes the model first, then the report files;
@@ -152,18 +152,13 @@ module StagedModel =
                 acc.Add(key, staged))
             files
 
-    /// Stage an edit: `db` (the edited copy) replaces the model, with the changes it made and the
-    /// report file edits it planned. The model as it was can be had back with `undo`.
-    let stage (m: StagedModel) (db: Database) (changes: ChangeSet.ObjectChange list) (files: Report.FileEdit list) =
-        m.History <-
-            {
-                Db = m.Db
-                Origins = m.Origins
-                Unsaved = m.Unsaved
-                Files = m.Files
-            }
-            :: m.History
-
+    /// Stage a batch without retaining a full model per edit in sessions that have no undo.
+    let stageWithoutUndo
+        (m: StagedModel)
+        (db: Database)
+        (changes: ChangeSet.ObjectChange list)
+        (files: Report.FileEdit list)
+        =
         m.Db <- db
 
         for c in changes do
@@ -175,6 +170,19 @@ module StagedModel =
 
         m.Unsaved <- m.Unsaved + changes.Length
         m.Files <- mergeFiles m.Files files
+
+    /// Interactive edits also retain the previous model and report overlay for undo.
+    let stage (m: StagedModel) db changes files =
+        m.History <-
+            {
+                Db = m.Db
+                Origins = m.Origins
+                Unsaved = m.Unsaved
+                Files = m.Files
+            }
+            :: m.History
+
+        stageWithoutUndo m db changes files
 
     /// Take back the last staged edit. False if there is none (since the load, save or revert).
     let undo (m: StagedModel) =

@@ -222,3 +222,21 @@ module ObjectRef =
           t :: _ -> Some t
         | ObjectKind.Table, [ t ] -> Some t
         | _ -> None
+
+    /// In a batch an object can move independently of its parent. Prefer the object's final
+    /// reference, then follow its nearest renamed ancestor (a hierarchy or a table).
+    let rec internal renamedTo (known: Map<ObjectRef, ObjectRef>) (r: ObjectRef) =
+        let child parent name =
+            renamedTo known parent
+            |> Option.map (fun p -> { r with Path = p.Path @ [ name ] })
+
+        match known.TryFind r, r.Path with
+        | Some target, _ -> Some target
+        | None, [ t; h; l ] -> child (inTable ObjectKind.Hierarchy t h) l
+        | None, [ t; name ] -> child (table t) name
+        | _ -> None
+
+    /// Apply a single step of an ordered sequence of edits.
+    let internal afterRename (original, target) =
+        let known = Map.ofList [ original, target ]
+        fun r -> renamedTo known r |> Option.defaultValue r

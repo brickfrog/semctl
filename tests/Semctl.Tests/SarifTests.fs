@@ -144,6 +144,90 @@ let tests =
                     Expect.equal r.Code ExitCode.output (name + r.Err)
                     Expect.equal (File.ReadAllBytes model) original name)
 
+        testCase "a report cannot replace the PBIR link used to resolve a model" (fun () ->
+            use t = project ()
+            let report = t.Combine "Sales.Report"
+            let link = Path.Combine(report, "definition.pbir")
+            let pbip = t.Combine "Sales.pbip"
+            let nested = t.Combine "other"
+            let nestedPbip = Path.Combine(nested, "Other.pbip")
+            write nestedPbip (pbipJson "../Sales.Report")
+
+            for input, output in
+                [
+                    pbip, link
+                    report, link
+                    nested, nestedPbip
+                    nested, link
+                    t.Path, link
+                    t.Path, pbip
+                ] do
+                let before = File.ReadAllBytes output
+                let r = semctl [ "validate"; input; "--sarif"; output ]
+                Expect.equal r.Code ExitCode.output (input + r.Err)
+                Expect.equal (File.ReadAllBytes output) before "project still opens")
+
+        testCase "a report cannot introduce new model files" (fun () ->
+            use t = project ()
+            let sm = t.Combine "Sales.SemanticModel"
+            let definition = Path.Combine(sm, "definition")
+            let folder = t.Combine "split"
+
+            match
+                ModelIO.save ModelIO.DatabaseJsonFolder ModelIO.SaveOptions.defaults false (sampleDatabase ()) folder
+            with
+            | Error e -> failtest (SemctlError.message e)
+            | Ok _ -> ()
+
+            Directory.CreateDirectory(Path.Combine(folder, "tables")) |> ignore
+
+            for input, output in
+                [
+                    sm, Path.Combine(sm, "model.bim")
+                    definition, Path.Combine(definition, "tables", "Issues.tmdl")
+                    folder, Path.Combine(folder, "tables", "Issues.json")
+                ] do
+                let r = semctl [ "validate"; input; "--sarif"; output ]
+                Expect.equal r.Code ExitCode.output (output + r.Err)
+                Expect.isFalse (File.Exists output) "model remains loadable"
+
+            for output in [ Path.Combine(definition, "issues.sarif"); t.Combine "outside.tmdl" ] do
+                let r = semctl [ "validate"; definition; "--sarif"; output ]
+                Expect.isTrue (File.Exists output) r.Err)
+
+        testCase "BPA protects indirect rule files even when they contain no rules" (fun () ->
+            use t = project ()
+            let projectRules = t.Combine(".semctl", "bpa.json")
+            let envRules = t.Combine "team.json"
+            let trx = t.Combine "first.trx"
+            let env = [ "SM_BPA_RULES", envRules ]
+            let paths = [ projectRules; envRules ]
+
+            for file in paths do
+                write file "[]"
+
+            for file in paths do
+                let r = semctlWithEnv env [ "bpa"; t.Path; "--trx"; trx; "--sarif"; file ]
+                Expect.equal r.Code ExitCode.output (file + r.Err)
+                Expect.equal (File.ReadAllText file) "[]" "rules intact"
+                Expect.isFalse (File.Exists trx) "no earlier report written")
+
+        testCase "BPA protects external rules referenced by a model annotation" (fun () ->
+            use t = new TempDir()
+            let db = sampleDatabase ()
+            let model = t.Combine "Sales.bim"
+            let rules = t.Combine "team.json"
+
+            db.Model.Annotations.Add(
+                new Annotation(Name = "BestPracticeAnalyzer_ExternalRuleFiles", Value = """["team.json"]""")
+            )
+
+            write model (JsonSerializer.SerializeDatabase db)
+            write rules "[]"
+            let r = semctl [ "bpa"; model; "--trx"; rules ]
+            Expect.equal r.Code ExitCode.output r.Err
+            Expect.equal (File.ReadAllText rules) "[]" "annotation's rules intact")
+
         testCase "the vendored schema is OASIS's file, unmodified"
         <| fun () ->
             Expect.equal

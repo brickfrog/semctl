@@ -204,33 +204,18 @@ let private renames (a: Side) (b: Side) (removed: ObjectEntry list) (added: Obje
 
     byTag
 
-/// Where a known rename sends a reference: the renamed object itself, or (for a renamed table) any
-/// object inside it, whose first path segment is the table name.
-let private renamedTo (known: (ObjectRef * ObjectRef) list) (r: ObjectRef) =
-    known
-    |> List.tryPick (fun (oldRef, newRef) ->
-        if r = oldRef then
-            Some newRef
-        else
-            match oldRef.Kind, oldRef.Path, newRef.Path, r.Path with
-            | ObjectKind.Table, [ oldTable ], [ newTable ], head :: rest when
-                head = oldTable && r.Kind <> ObjectKind.Table
-                ->
-                Some { r with Path = newTable :: rest }
-            | _ -> None)
-
 /// Collapse an ordered edit log to the original-to-final mapping that compare expects.
-/// Follow children through intermediate table names as well as explicit field moves.
+/// Follow children through intermediate table and hierarchy names as well as explicit field moves.
 let composeRenames (before: Database) (edits: (ObjectRef * ObjectRef) list) =
     match edits with
     | []
     | [ _ ] -> edits
     | _ ->
+        let steps = edits |> List.map ObjectRef.afterRename
+
         objects before
         |> List.choose (fun entry ->
-            let current =
-                edits
-                |> List.fold (fun r edit -> renamedTo [ edit ] r |> Option.defaultValue r) entry.Ref
+            let current = steps |> List.fold (fun r step -> step r) entry.Ref
 
             if current = entry.Ref then
                 None
@@ -241,14 +226,15 @@ let composeRenames (before: Database) (edits: (ObjectRef * ObjectRef) list) =
 ///   1. known renames (and the very same reference under a new key, e.g. a relationship whose
 ///      table was renamed);
 ///   2. unique lineage tags;
-///   3. children of any table renamed in 1-2, which follow their table even without tags.
+///   3. children of a table or hierarchy renamed in 1-2, even without their own tags.
 let private allRenames (opts: Options) (a: Side) (b: Side) (removed: ObjectEntry list) (added: ObjectEntry list) =
     let pairBy (mapping: (ObjectRef * ObjectRef) list) (sameRef: bool) (removed: ObjectEntry list) added =
         let addedByRef = added |> List.map (fun (e: ObjectEntry) -> e.Ref, e) |> Map.ofList
+        let known = Map.ofList mapping
 
         removed
         |> List.choose (fun (before: ObjectEntry) ->
-            renamedTo mapping before.Ref
+            ObjectRef.renamedTo known before.Ref
             |> Option.orElse (if sameRef then Some before.Ref else None)
             |> Option.bind (fun target -> Map.tryFind target addedByRef)
             |> Option.map (fun after -> before, after))
@@ -265,12 +251,12 @@ let private allRenames (opts: Options) (a: Side) (b: Side) (removed: ObjectEntry
     let tagged = renames a b removed added
     let removed, added = without tagged removed added
 
-    let tableRenames =
+    let parentRenames =
         first @ tagged
-        |> List.filter (fun (x, _) -> x.Ref.Kind = ObjectKind.Table)
+        |> List.filter (fun (x, _) -> x.Ref.Kind = ObjectKind.Table || x.Ref.Kind = ObjectKind.Hierarchy)
         |> List.map (fun (x, y) -> x.Ref, y.Ref)
 
-    first @ tagged @ pairBy tableRenames false removed added
+    first @ tagged @ pairBy parentRenames false removed added
 
 let compare (opts: Options) (before: Database) (after: Database) : Change list =
     let a = side before

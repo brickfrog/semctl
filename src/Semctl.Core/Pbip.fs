@@ -72,9 +72,9 @@ let private resolveRelative (baseDir: string) (relative: string) =
 
     Path.GetFullPath(Path.Combine(baseDir, normalized))
 
-/// The semantic model folder a report folder points at, via definition.pbir byPath.
-let semanticModelOfReport (reportDir: string) : Result<string, SemctlError> =
+let internal semanticModelOfReportWith (onInput: string -> unit) (reportDir: string) : Result<string, SemctlError> =
     let pbir = Path.Combine(reportDir, pbirFileName)
+    onInput pbir
 
     if not (File.Exists pbir) then
         Error(InvalidPbip(reportDir, $"missing {pbirFileName}"))
@@ -89,8 +89,13 @@ let semanticModelOfReport (reportDir: string) : Result<string, SemctlError> =
                 | :? JsonObject as o when o.ContainsKey "byConnection" -> Error(RemoteModelReference reportDir)
                 | _ -> Error(InvalidPbip(pbir, "no datasetReference.byPath.path"))
 
-/// Semantic model folders reachable from a .pbip file (through its report artifacts).
-let semanticModelsOfPbip (pbipFile: string) : Result<string list, SemctlError> =
+/// The semantic model folder a report folder points at, via definition.pbir byPath.
+let semanticModelOfReport reportDir =
+    semanticModelOfReportWith ignore reportDir
+
+let internal semanticModelsOfPbipWith (onInput: string -> unit) (pbipFile: string) : Result<string list, SemctlError> =
+    onInput pbipFile
+
     match readJson pbipFile with
     | Error e -> Error(InvalidPbip(pbipFile, e))
     | Ok json ->
@@ -111,7 +116,7 @@ let semanticModelsOfPbip (pbipFile: string) : Result<string list, SemctlError> =
         if reportDirs.IsEmpty then
             Error(InvalidPbip(pbipFile, "no report artifacts listed"))
         else
-            let results = reportDirs |> List.map semanticModelOfReport
+            let results = reportDirs |> List.map (semanticModelOfReportWith onInput)
 
             match
                 results
@@ -127,6 +132,10 @@ let semanticModelsOfPbip (pbipFile: string) : Result<string list, SemctlError> =
                     | Error _ -> None)
                 |> List.distinct
                 |> Ok
+
+/// Semantic model folders reachable from a .pbip file (through its report artifacts).
+let semanticModelsOfPbip pbipFile =
+    semanticModelsOfPbipWith ignore pbipFile
 
 let isSemanticModelFolder (dir: string) =
     File.Exists(Path.Combine(dir, pbismFileName))

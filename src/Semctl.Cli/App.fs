@@ -81,12 +81,6 @@ let private withHint (message: string) (suggestions: string list) =
 
         first.TrimEnd('.') + Suggest.hint suggestions + "." + rest
 
-/// `sm test run ... --watch`.
-let private (|WatchedTestRun|_|) (args: ParseResults<TestCommand.Args>) =
-    match args.TryGetSubCommand() with
-    | Some(TestCommand.Run run) when run.Contains TestCommand.RunArgs.Watch -> Some run
-    | _ -> None
-
 /// Commands whose arguments name no model of a session (`sm interactive` passes them as typed).
 let private modelessCommands =
     set [
@@ -219,20 +213,16 @@ let rec runWithInput
                     | Some(Diff args) -> DiffCommand.run ctx args
                     | Some(Deps args) -> DepsCommand.run ctx args
                     | Some(Init args) -> InitCommand.run ctx args
-                    | Some(Validate args) when args.Contains ValidateCommand.Args.Watch ->
-                        WatchCommands.validate ctx args
                     | Some(Validate args) -> ValidateCommand.run ctx args
                     | Some(Rename args) -> RenameCommand.run ctx args
                     | Some(Remove args) -> RemoveCommand.run ctx args
                     | Some(Move args) -> MoveCommand.run ctx args
-                    | Some(Bpa args) when args.Contains BpaCommand.Args.Watch -> WatchCommands.bpa ctx args
                     | Some(Bpa args) -> BpaCommand.run ctx args
                     | Some(Set args) -> SetCommand.run ctx args
                     | Some(Add args) -> AddCommand.run ctx args
                     | Some(Translations args) -> TranslationsCommand.run ctx args
                     | Some(Perspective args) -> PerspectiveCommand.run ctx args
                     | Some(Script args) -> ScriptCommand.run ctx args
-                    | Some(Lint args) when args.Contains LintCommand.Args.Watch -> WatchCommands.lint ctx args
                     | Some(Lint args) -> LintCommand.run ctx args
                     | Some(Format args) -> FormatCommand.run ctx args
                     | Some(Connect args) -> ConnectCommand.run ctx args
@@ -243,7 +233,6 @@ let rec runWithInput
                     | Some(Deploy args) -> DeployCommand.run ctx args
                     | Some(Data args) -> DataCommand.run ctx args
                     | Some(Refresh args) -> RefreshCommand.run ctx args
-                    | Some(Test(WatchedTestRun run as args)) -> WatchCommands.testRun ctx args run
                     | Some(Test args) -> TestCommand.run ctx args
                     | Some(Completion args) -> CompletionCommand.run parser.Value ctx args
                     | Some(Complete args) -> CompletionCommand.complete parser.Value ctx args

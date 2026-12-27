@@ -173,6 +173,50 @@ let tests =
             Expect.contains renamed "measure:Sales/Total -> measure:Fact Sales/Total" ""
             Expect.contains renamed "column:Sales/Amount -> column:Fact Sales/Amount" ""
 
+        testCase "levels follow the closest renamed ancestor regardless of mapping order"
+        <| fun () ->
+            let before, after = sampleDatabase (), sampleDatabase ()
+            let date = after.Model.Tables.["Date"]
+            date.Name <- "Dates"
+            date.Hierarchies.["Calendar"].Name <- "Fiscal"
+            date.Hierarchies.["Fiscal"].Levels.["Year"].Name <- "FY"
+
+            let hierarchy t h =
+                ObjectRef.inTable ObjectKind.Hierarchy t h
+
+            let mapping = [
+                ObjectRef.table "Date", ObjectRef.table "Dates"
+                hierarchy "Date" "Calendar", hierarchy "Dates" "Fiscal"
+                ObjectRef.level "Date" "Calendar" "Year", ObjectRef.level "Dates" "Fiscal" "FY"
+            ]
+
+            for known in [ mapping; List.rev mapping ] do
+                let cs =
+                    compare
+                        {
+                            Options.none with
+                                KnownRenames = known
+                        }
+                        before
+                        after
+
+                Expect.isFalse (cs |> List.exists (fun c -> c.Kind = Added || c.Kind = Removed)) "all objects paired"
+                let labels = cs |> List.map _.Label
+                Expect.contains labels "level:Date/Calendar/Year -> level:Dates/Fiscal/FY" "explicit level rename"
+                Expect.contains labels "level:Date/Calendar/Month -> level:Dates/Fiscal/Month" "inherited rename"
+
+        testCase "untagged levels follow a hierarchy matched by lineage"
+        <| fun () ->
+            let before, after = sampleDatabase (), sampleDatabase ()
+
+            for db in [ before; after ] do
+                db.Model.Tables.["Date"].Hierarchies.["Calendar"].LineageTag <- "tag-calendar"
+
+            after.Model.Tables.["Date"].Hierarchies.["Calendar"].Name <- "Fiscal"
+            let cs = compare Options.none before after
+            Expect.isFalse (cs |> List.exists (fun c -> c.Kind = Added || c.Kind = Removed)) "no adds or removes"
+            Expect.contains (cs |> List.map _.Label) "level:Date/Calendar/Year -> level:Date/Fiscal/Year" ""
+
         testCase "a relationship keyed by endpoints whose table was renamed is modified, not added + removed"
         <| fun () ->
             let tag (db: Database) =

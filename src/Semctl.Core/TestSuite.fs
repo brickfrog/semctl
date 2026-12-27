@@ -257,7 +257,7 @@ type TestCase = {
     Tables: InlineTable list
     Filters: TestFilter list
     Body: TestBody
-    /// The source of a query loaded from a file, for report destination checks.
+    /// The source of a query loaded from a file.
     QueryFile: string option
     Expect: Expect
     /// For expected tables and snapshots (column expectations carry their own).
@@ -718,7 +718,8 @@ module TestSuite =
         Tags: string list
         Filters: TestFilter list
         Tables: InlineTable list
-        Directory: string
+        FilePath: string -> Node -> string
+        DataPath: Node -> string
         Now: Semctl.Engine.Clock option
         Roles: string list
         Identity: Semctl.DaxEngine.Identity option
@@ -918,8 +919,7 @@ module TestSuite =
                     | None -> SuiteValue.Null))
         )
 
-    let private tableFile (directory: string) (n: Node) : TableExpect =
-        let path = Path.GetFullPath(Path.Combine(directory, asText "file" n))
+    let private tableFile (n: Node, path: string) : TableExpect =
         let extension = Path.GetExtension(path).ToLowerInvariant()
 
         if extension <> ".csv" && extension <> ".json" then
@@ -932,7 +932,7 @@ module TestSuite =
     let private queryExpectKeys = [ "rows"; "empty"; "columns"; "error"; "table"; "file"; "ordered"; "snapshot" ]
 
     /// `expect` of a query test: the reserved keys, and every other key a column of the result.
-    let private queryExpect (d: Defaults) (inherited: SuiteTolerance) (n: Node) : Expect =
+    let private queryExpect expectedFile (inherited: SuiteTolerance) (n: Node) : Expect =
         let pairs = asMap "expect" n
         let reserved key = tryKey key pairs
 
@@ -965,10 +965,10 @@ module TestSuite =
                     | names -> names |> List.map (asText "a column name"))
             Error = reserved "error" |> Option.bind errorExpect
             Table =
-                match reserved "table", reserved "file" with
-                | Some _, Some f -> fail f "give the expected table as `table` or as `file`, not both"
+                match reserved "table", expectedFile with
+                | Some _, Some(f, _) -> fail f "give the expected table as `table` or as `file`, not both"
                 | Some t, None -> Some(tableRows t)
-                | None, Some f -> Some(tableFile d.Directory f)
+                | None, Some file -> Some(tableFile file)
                 | None, None -> None
             Ordered = reserved "ordered" |> Option.map (asBool "ordered")
             Snapshot =
@@ -1108,8 +1108,20 @@ module TestSuite =
 
     let private parseTest (d: Defaults) (matrix: (string * SuiteValue) list) (n: Node) : TestCase =
         let pairs = asMap "a test" n
-        checkKeys "a test" testKeys pairs
         let get key = tryKey key pairs
+
+        // Resolve all declared paths before the first read or validation failure. For example,
+        // a missing query must not leave the test's expected CSV available for report output.
+        let queryFile = get "query_file" |> Option.map (d.FilePath "query_file")
+        let data = get "data" |> Option.map d.DataPath
+
+        let expectedFile =
+            match get "expect" with
+            | Some { Kind = Mapping fields } ->
+                tryKey "file" fields |> Option.map (fun node -> node, d.FilePath "file" node)
+            | _ -> None
+
+        checkKeys "a test" testKeys pairs
 
         let name =
             match get "name" with
@@ -1122,12 +1134,10 @@ module TestSuite =
                 |> List.choose (fun k -> get k |> Option.map (fun v -> k, v))
                 |> List.sortBy (fun (_, v: Node) -> v.Line, v.Column)
 
-            match given with
-            | [] -> fail n $"test '{name}' needs one of query, query_file, measure, expression, assert"
-            | [ "query", v ] -> TestBody.Query(asText "query" v)
-            | [ "query_file", v ] ->
-                let path = Path.GetFullPath(Path.Combine(d.Directory, asText "query_file" v))
-
+            match given, queryFile with
+            | [], _ -> fail n $"test '{name}' needs one of query, query_file, measure, expression, assert"
+            | [ "query", v ], _ -> TestBody.Query(asText "query" v)
+            | [ "query_file", v ], Some path ->
                 try
                     // Matrix placeholders work in a query file as in an inline query.
                     let text = File.ReadAllText path
@@ -1144,10 +1154,10 @@ module TestSuite =
                 | :? DirectoryNotFoundException -> fail v $"the file {path} does not exist"
                 | :? IOException
                 | :? UnauthorizedAccessException as e -> fail v $"can't read {path}: {e.Message}"
-            | [ "measure", v ] -> TestBody.Scalar(measureReference (asText "measure" v))
-            | [ "expression", v ] -> TestBody.Scalar(asText "expression" v)
-            | [ "assert", v ] -> TestBody.Assert(asText "assert" v)
-            | (_, _) :: (second, v) :: _ ->
+            | [ "measure", v ], _ -> TestBody.Scalar(measureReference (asText "measure" v))
+            | [ "expression", v ], _ -> TestBody.Scalar(asText "expression" v)
+            | [ "assert", v ], _ -> TestBody.Assert(asText "assert" v)
+            | (_, _) :: (second, v) :: _, _ ->
                 fail v $"test '{name}' has more than one of query, query_file, measure, expression, assert ('{second}')"
             | _ -> fail n "a test needs one of query, query_file, measure, expression, assert"
 
@@ -1170,7 +1180,7 @@ module TestSuite =
             // A test still to be written needs no expectation yet.
             | _, None when skip.IsSome -> noExpect
             | _, None -> fail n $"test '{name}' has no `expect` (mark it `pending: true` if it is still to be written)"
-            | TestBody.Query _, Some e -> queryExpect d testTolerance e
+            | TestBody.Query _, Some e -> queryExpect expectedFile testTolerance e
             | TestBody.Scalar _, Some e -> scalarExpect testTolerance e
 
         {
@@ -1180,15 +1190,11 @@ module TestSuite =
                 d.Tags @ (get "tags" |> Option.map tags |> Option.defaultValue [])
                 |> List.distinct
             Line = n.Line
-            Data =
-                get "data"
-                |> Option.map (fun v -> Path.GetFullPath(Path.Combine(d.Directory, asText "data" v)))
+            Data = data
             Tables = mergeTables d.Tables (get "tables" |> Option.map inlineTables |> Option.defaultValue [])
             Filters = mergeFilters d.Filters (get "filters" |> Option.map filters |> Option.defaultValue [])
             Body = body
-            QueryFile =
-                get "query_file"
-                |> Option.map (fun v -> Path.GetFullPath(Path.Combine(d.Directory, asText "query_file" v)))
+            QueryFile = queryFile
             Expect = expect
             Tolerance = testTolerance
             Skip = skip
@@ -1256,11 +1262,15 @@ module TestSuite =
 
     let private defaultsKeys = [ "tolerance"; "tolerance_abs"; "tags"; "filters" ]
 
-    /// Read a suite from its text. `file` says where relative paths start and whether the text is
-    /// JSON (`.json`) or YAML. Every problem found is returned, each with its line.
-    let parse (file: string) (text: string) : Result<TestSuiteFile, SuiteIssue list> =
+    let private parseWith onFile onData (file: string) (text: string) : Result<TestSuiteFile, SuiteIssue list> =
         let file = Path.GetFullPath file
         let directory = Path.GetDirectoryName file
+
+        let resolve notify key node =
+            let path = Path.GetFullPath(Path.Combine(directory, asText key node))
+            notify path
+            path
+
         let issues = ResizeArray<SuiteIssue>()
         let notes = ResizeArray<SuiteIssue>()
 
@@ -1328,7 +1338,8 @@ module TestSuite =
                     |> Option.bind (fun v -> attempt (fun () -> filters v))
                     |> Option.defaultValue []
                 Tables = field "tables" inlineTables |> Option.defaultValue []
-                Directory = directory
+                FilePath = resolve onFile
+                DataPath = resolve onData "data"
                 Now = field "now" clock
                 Roles = field "roles" roles |> Option.defaultValue []
                 Identity = field "identity" identity
@@ -1362,7 +1373,7 @@ module TestSuite =
                     field "suite" (asText "suite")
                     |> Option.defaultValue (Path.GetFileName(stem file))
                 Description = field "description" (asText "description")
-                Data = field "data" (fun v -> Path.GetFullPath(Path.Combine(directory, asText "data" v)))
+                Data = field "data" d.DataPath
                 Tests = tests
                 Notes = List.ofSeq notes
             }
@@ -1372,9 +1383,14 @@ module TestSuite =
             else
                 Ok suite
 
-    /// Read a suite file.
-    let load (file: string) : Result<TestSuiteFile, SuiteIssue list> =
+    /// Read a suite from its text. `file` says where relative paths start and whether the text is
+    /// JSON (`.json`) or YAML. Every problem found is returned, each with its line.
+    let parse file text = parseWith ignore ignore file text
+
+    /// Report dependencies as they are resolved, including files missing from an invalid suite.
+    let loadWith onFile onData (file: string) : Result<TestSuiteFile, SuiteIssue list> =
         let full = Path.GetFullPath file
+        onFile full
 
         let problem (message: string) =
             Error [
@@ -1387,9 +1403,12 @@ module TestSuite =
             ]
 
         try
-            parse full (File.ReadAllText full)
+            parseWith onFile onData full (File.ReadAllText full)
         with
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> problem "the file does not exist"
         | :? IOException
         | :? UnauthorizedAccessException as e -> problem $"can't read the file: {e.Message}"
+
+    /// Read a suite file.
+    let load file = loadWith ignore ignore file

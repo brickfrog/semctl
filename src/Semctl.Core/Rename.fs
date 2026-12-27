@@ -154,25 +154,6 @@ let collision (entries: ObjectEntry list) (r: ObjectRef) =
     siblings entries placeholder
     |> List.tryFind (fun e -> eqCi (ObjectEntry.name e) (ObjectRef.name r))
 
-/// The ref an object (or one of its children) has after the target is renamed.
-let private mapRef (target: ObjectRef) (newRef: ObjectRef) (r: ObjectRef) =
-    let n = target.Path.Length
-
-    if r = target then
-        newRef
-    elif
-        (target.Kind = ObjectKind.Table || target.Kind = ObjectKind.Hierarchy)
-        && r.Path.Length > n
-        && List.truncate n r.Path = target.Path
-        && r.Kind <> ObjectKind.Table
-    then
-        {
-            r with
-                Path = List.updateAt (n - 1) (ObjectRef.name newRef) r.Path
-        }
-    else
-        r
-
 /// A Deps property path after the target is renamed (RLS paths embed the table name).
 let private mapVia (target: ObjectEntry) (newName: string) (via: string) =
     match target.Object with
@@ -539,7 +520,7 @@ let private verify (db: Database) (before: Deps.Graph) (plan: RenamePlan) =
         db
         before
         (fun find -> applyWith (fun e -> find e.Ref) plan)
-        (mapRef plan.Target.Ref plan.NewRef)
+        (ObjectRef.afterRename (plan.Target.Ref, plan.NewRef))
         (mapVia plan.Target plan.NewName)
 
 /// Plan renaming an object: validate the new name and work out every expression edit.

@@ -45,6 +45,10 @@ Use `--eol lf|crlf`, `--indent-spaces N` or `--include-sensitive` to change thes
 non-empty destination without `--force`. With `--force`, stale `.tmdl` files are removed and unrelated files are
 left alone. Re-saving a PBIP folder keeps its `.platform` `logicalId` and its `definition.pbism` settings.
 
+If a save or export fails partway through, sm attempts to undo its writes and restore deleted files.
+It reports any rollback failures. The undo information lives in memory, so a process crash or power loss
+can still interrupt a save.
+
 ### Writing PBIP
 
 A PBIP save merges into what's there and never clobbers it:

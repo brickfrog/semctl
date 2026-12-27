@@ -384,6 +384,9 @@ module Fixture =
         | ".json" -> Some FileFormat.Json
         | _ -> None
 
+    /// Files considered when discovering tables in a fixture directory.
+    let isDataFile path = (formatOf path).IsSome
+
     /// Which files are which tables' (a pure function of the names, so it behaves the same on a
     /// case-sensitive and a case-insensitive file system).
     type Assignment = {
@@ -397,7 +400,7 @@ module Fixture =
     let assign (tableNames: string list) (fileNames: string list) : Assignment =
         let files =
             fileNames
-            |> List.filter (fun f -> (formatOf f).IsSome)
+            |> List.filter isDataFile
             |> List.sortWith (fun a b -> String.CompareOrdinal(a, b))
 
         let stem (f: string) = Path.GetFileNameWithoutExtension f

@@ -320,6 +320,35 @@ let tests =
             Expect.isFalse failed (saved.GetRawText())
             Expect.isTrue ((loadModel path).Model.Tables.["Sales"].Measures.ContainsName "Net Revenue") "saved")
 
+        testCase "a tagless measure renamed with its table retains its existing error in an MCP batch" (fun () ->
+            use t = new TempDir()
+            let path = t.Combine "broken.bim"
+            let db = sampleDatabase ()
+            db.Model.Tables.["Sales"].Measures.["Total"].Expression <- "QUACK(1)"
+            write path (Microsoft.AnalysisServices.Tabular.JsonSerializer.SerializeDatabase db)
+
+            let rename a b =
+                box (dict [ "op", "rename"; "object", a; "newName", b ])
+
+            let result =
+                mcp [ path; "--allow"; "metadata-write"; "--save" ] [
+                    1, "apply_changes", ops [ rename "table:Sales" "Orders"; rename "[Total]" "Revenue" ]
+                    2, "save_model", box (dict<string, obj> [])
+                ]
+
+            let applied, failed = result 1
+            Expect.isFalse failed (applied.GetRawText())
+
+            for field in [ "created"; "deleted" ] do
+                Expect.equal (applied.GetProperty("summary").GetProperty(field).GetInt32()) 0 field
+
+            for field in [ "introducedErrors"; "resolvedErrors" ] do
+                Expect.equal (applied.GetProperty(field).GetArrayLength()) 0 field
+
+            let saved, failed = result 2
+            Expect.isFalse failed (saved.GetRawText())
+            Expect.isTrue ((loadModel path).Model.Tables.["Orders"].Measures.ContainsName "Revenue") "saved")
+
         testCase "mcp rename rewrites the report: staged with the batch, written by save_model"
         <| fun () ->
             let t, file = withReport ()

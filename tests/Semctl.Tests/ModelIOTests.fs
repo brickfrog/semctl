@@ -228,6 +228,51 @@ let tests =
                 Expect.isTrue (File.Exists(Path.Combine(dir, "README.md"))) "unrelated file kept"
                 Expect.isFalse ((reload dir).Model.Tables.Contains "Date") ""
 
+            testCase "a failed forced export restores deleted and overwritten files"
+            <| fun () ->
+                use t = new TempDir()
+                let dir = t.Combine "out"
+                let previous = sampleDatabase ()
+                previous.Model.Roles.Clear()
+                previous.Model.Tables.Add(new Table(Name = "Archive"))
+                saveTo TmdlFolder dir previous |> ignore
+                // Writing the incoming Readers role requires a directory at this path.
+                write (Path.Combine(dir, "roles")) "keep this file"
+
+                let snapshot () =
+                    Directory.GetFiles(dir, "*", SearchOption.AllDirectories)
+                    |> Array.map (fun p -> Path.GetRelativePath(dir, p), File.ReadAllBytes p)
+                    |> Map.ofArray
+
+                let before = snapshot ()
+                Expect.isTrue (before.ContainsKey(Path.Combine("tables", "Archive.tmdl"))) "old table"
+
+                match save TmdlFolder { SaveOptions.defaults with Eol = CrLf } true (sampleDatabase ()) dir with
+                | Error(SaveFailed _) -> ()
+                | other -> failtestf "expected a write error, got %A" other
+
+                Expect.equal (snapshot ()) before "failed export left the previous model intact"
+
+            testCase "a late PBIP failure restores model.bim and the original definition.pbism"
+            <| fun () ->
+                use t = new TempDir()
+                let dir = t.Combine "Sales.SemanticModel"
+                let bim = Path.Combine(dir, "model.bim")
+                let metadata = Path.Combine(dir, "definition.pbism")
+                saveTo BimFile bim (sampleDatabase ()) |> ignore
+                let original = File.ReadAllBytes bim
+                write metadata (pbism "1.0")
+                // The last step needs to create a file here, after upgrading the model to TMDL.
+                Directory.CreateDirectory(Path.Combine(dir, ".platform")) |> ignore
+
+                match save PbipFolder SaveOptions.defaults true (sampleDatabase ()) dir with
+                | Error(SaveFailed _) -> ()
+                | other -> failtestf "expected a write error, got %A" other
+
+                Expect.equal (File.ReadAllBytes bim) original "original model"
+                Expect.equal (File.ReadAllText metadata) (pbism "1.0") "original metadata"
+                Expect.isFalse (Directory.Exists(Path.Combine(dir, "definition"))) "no ambiguous second model"
+
             testCase "a folder format onto an existing file is an error"
             <| fun () ->
                 use t = new TempDir()

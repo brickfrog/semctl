@@ -681,7 +681,12 @@ let run (ctx: Ctx) (args: ParseResults<Args>) (input: TextReader option) (host: 
         UsageError
             "expected a model: sm interactive <model> (or make one the active connection with `sm connect <model>`)"
     | Some model ->
-        match StagedModel.load ctx model with
+        let history = args.TryGetResult Args.History
+
+        match
+            ReportOutput.check [ model ] [] [ history ]
+            |> Result.bind (fun () -> StagedModel.load ctx model)
+        with
         | Error e -> Failed e
         | Ok staged ->
             let piped =
@@ -693,7 +698,7 @@ let run (ctx: Ctx) (args: ParseResults<Args>) (input: TextReader option) (host: 
                 Echo = args.Contains Args.Echo
                 Batch = not (args.Contains Args.No_Batch)
                 Banner = not (args.Contains Args.No_Banner)
-                HistoryFile = args.TryGetResult Args.History
+                HistoryFile = history
             }
 
             let lines =

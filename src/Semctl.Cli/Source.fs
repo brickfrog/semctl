@@ -21,7 +21,7 @@ let access (ctx: Ctx) : Remote.Access = {
 }
 
 /// Load a model from a path, or from a server for `xmla:<server>[;<database>]`.
-let load (ctx: Ctx) (model: string) : Result<ModelSource * Database, SemctlError> =
+let loadWith resolve (ctx: Ctx) (model: string) : Result<ModelSource * Database, SemctlError> =
     match ModelIO.Override.tryLoad model with
     | Some loaded -> Ok loaded
     | None ->
@@ -29,4 +29,7 @@ let load (ctx: Ctx) (model: string) : Result<ModelSource * Database, SemctlError
         if XmlaAddress.isRemote model then
             XmlaAddress.parse model |> Result.bind (Remote.loadModel (access ctx))
         else
-            ModelIO.loadPath model
+            resolve model
+            |> Result.bind (fun source -> ModelIO.load source |> Result.map (fun db -> source, db))
+
+let load ctx model = loadWith ModelSource.resolve ctx model

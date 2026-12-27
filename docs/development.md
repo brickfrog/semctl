@@ -40,17 +40,27 @@ Single-file binaries are compressed and not trimmed, because TOM relies on refle
 sign-in broker, which sm never uses (it signs in with a token, a service principal or a device code, all in
 managed code), and the optional `msasxpress.dll` transport compression on Windows.
 
-Layout:
+## Project layout
 
 - `src/Semctl.Core` holds the model logic and never prints anything. Commands return typed results and
-  `SemctlError` values.
-- `src/Semctl.Xmla` is the only assembly that opens connections to servers. Everything goes through
-  `IXmlaConnector` / `IXmlaSession` (`Session.fs`); `Live.fs` is the one implementation that uses the client
-  libraries' connection types, and tests use a fake. `Remote.fs` holds the logic on top, `Credentials.fs` reads the
-  `SM_XMLA_*` variables, and `Failures.fs` turns client-library errors into `SemctlError`s with secrets scrubbed.
-- `src/Semctl.Cli` handles argument parsing (Argu) and text/JSON rendering:
+  `SemctlError` values. `SaveGate.fs` checks edits for new errors. `ModelIO.fs` uses `SaveJournal.fs` to
+  undo file changes when an in-place save or export fails.
+- `src/Semctl.Xmla` handles live connections. XMLA calls go through `IXmlaConnector` / `IXmlaSession`
+  (`Session.fs`), implemented by `Live.fs` and replaced with fakes in tests. `Remote.fs` uses these interfaces
+  and `Credentials.fs` reads the `SM_XMLA_*` variables. `SchemaCheckLiveSql.fs` connects
+  to SQL Server for schema checks. `Failures.fs` scrubs secrets from client-library errors.
+- `src/Semctl.Scripting` compiles C# scripts against the model in memory using Roslyn.
+- `src/Semctl.Cli` references all three projects and handles argument parsing (Argu) and text/JSON rendering.
   - `Output.fs` holds the JSON helpers.
   - `Common.fs` holds exit codes, `Outcome`, `Ctx` and argument helpers.
+  - `Staging.fs` tracks unsaved model and report edits for `sm interactive` and `sm mcp`.
+  - `CommandInputs.fs` records local inputs for a single run. Watchable commands pass their model and all
+    destinations to `Watch.command`. Use `inputs.Resolve` when loading the model and register files and
+    directories as the loaders encounter them, before reading them. This lets a watch recover from missing
+    inputs and follow new references on the next run.
+  - `ReportOutput.fs` checks destinations for reports, text exports and session logs. Call
+    `ReportOutput.checkInputs` before the first write. Commands with only explicit inputs can use
+    `ReportOutput.check`. Watch mode uses the same directory rules and excludes the declared destinations.
   - `Commands/<Name>Command.fs` holds one command each: its `summary`, `Args`, renderers and `run`.
 
 To add a command:
@@ -59,13 +69,12 @@ To add a command:
 3. Add it to `Semctl.Cli.fsproj`, before `Args.fs`.
 4. Add a case to `CliArgs` in `Args.fs`, plus its usage line (`<Name>Command.summary`).
 5. Add a dispatch line in `App.fs`.
-6. Put its CLI tests in `tests/Semctl.Tests/<Name>CommandTests.fs`, using `CliHarness` (`sm`, `json`,
+6. Put its CLI tests in `tests/Semctl.Tests/<Name>CommandTests.fs`, using `CliHarness` (`semctl`, `json`,
    `project`).
 
 ## The DAX parser (`Semctl.Core`)
 
-A real DAX parser, the first step of a local DAX engine. It has no command of its own yet: it is the library the
-evaluator is written against. Three modules, none of which knows about a model:
+The local DAX engine uses three parser modules that work independently of a model.
 
 - `DaxAst` is the tree. Every node carries the span (offset and length) of its source text. Names are unresolved,
   exactly as written: `Sales` (a table, a variable or a parameter), `'Sales'`, `Sales[Amount]` (a column or a
@@ -123,11 +132,16 @@ yet**; many cases are worked out by hand from documented rules, and some are mar
   ```
 
 - `dotnet test` checks every case file (the model builds, the rows are a valid fixture, the query parses, the
-  expectation is well-formed) and that every model embeds its rows exactly. The `conformance (engine)` test list
-  is skipped until the engine exists: set `engine` at the top of `ConformanceTests.fs`. `expectedUnsupported`
-  there lists the tags the engine may leave for later. It takes any tag, a function's name included (`round`,
-  `format`): the area tags (`math-functions`...) mark the cases in that area's folder, and cases elsewhere call
-  such functions too, tagged only with the function.
+  expectation is well-formed) and that every model embeds its rows exactly. The `conformance (engine)` tests
+  run the queries locally. `tests/conformance/engine-baseline.tsv` records known outcomes by case and kind.
+  A change of kind fails the test, including an unexpected pass. Remove a baseline entry once the case passes.
+  Set `SEMCTL_CONFORMANCE_REPORT` to a fresh file path to append the actual outcomes and reasons as TSV.
+- To check incremental filtering and grouped aggregation against full recomputation, use the Expecto runner.
+  It prints the comparison counts and fails on any mismatch.
+
+  ```sh
+  SEMCTL_CHECK_INCREMENTAL=1 dotnet run --project tests/Semctl.Tests -c Release -- --no-spinner
+  ```
 - `QueryResult.compare` (`Semctl.Core`) is the comparison: columns by name, rows as a multiset unless ordered,
   doubles within a tolerance, int64 and decimal exactly, and differences of type (`1` against `1.0`, a column
   declared `double` instead of `decimal`) reported apart from differences of value. `QueryResult.ofJson` reads

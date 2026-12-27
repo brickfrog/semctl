@@ -1,7 +1,7 @@
 {
   "title": "HOUR, MINUTE and SECOND of a dateTime with a time part",
   "model": "scalar",
-  "query": "EVALUATE VAR t = dt\"2020-10-15T22:45:30\" RETURN ROW ( \"h\", HOUR ( t ), \"m\", MINUTE ( t ), \"s\", SECOND ( t ) )",
+  "query": "EVALUATE VAR __stamp = dt\"2020-10-15T22:45:30\" RETURN ROW ( \"h\", HOUR ( __stamp ), \"m\", MINUTE ( __stamp ), \"s\", SECOND ( __stamp ) )",
   "expected": [
     {
       "columns": [

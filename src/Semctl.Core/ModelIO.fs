@@ -493,6 +493,16 @@ let private relativeFiles (dir: string) =
 
 type DiskVersion = private DiskVersion of Map<string, string>
 
+/// Would a file at this relative path (with '/' separators) be part of a folder model?
+let isManagedRelative format (relative: string) =
+    match format with
+    | Tmdl ->
+        isTmdlFile relative
+        || relative.EndsWith(".tmd", StringComparison.OrdinalIgnoreCase)
+    | DatabaseJson -> FolderFormat.isManagedFile relative
+    | Bim
+    | Xmla -> false
+
 /// All files an in-place save could replace or delete, including stale files.
 let managedFiles (source: ModelSource) = [
     match source.Format with
@@ -500,14 +510,8 @@ let managedFiles (source: ModelSource) = [
     | Bim -> yield source.Path
     | Tmdl
     | DatabaseJson ->
-        let managed =
-            if source.Format = Tmdl then
-                fun name -> isTmdlFile name || name.EndsWith(".tmd", StringComparison.OrdinalIgnoreCase)
-            else
-                FolderFormat.isManagedFile
-
         for relative in relativeFiles source.Path do
-            if managed relative then
+            if isManagedRelative source.Format relative then
                 yield Path.Combine(source.Path, relative)
 
         match source.Format, source.SemanticModelFolder with
@@ -851,7 +855,8 @@ let private saveItemWith
             | DatabaseJsonFolder -> saveDatabaseJson journal opts db destination
 
 let saveItem item format opts force db destination =
-    saveItemWith None item format opts force db destination
+    // Exports can replace a whole folder. A later write failure must also undo stale-file deletions.
+    SaveJournal.run destination (fun journal -> saveItemWith (Some journal) item format opts force db destination)
 
 /// saveItem with no source item.
 let save (format: OutputFormat) (opts: SaveOptions) (force: bool) (db: Database) (destination: string) =

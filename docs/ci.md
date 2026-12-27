@@ -38,8 +38,12 @@ the code as its title.
 `validate`, `bpa`, `lint`, `data check` and `schemacheck` take `--sarif <file>`: they also write their findings as a
 [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html) log, the format code scanning
 UIs (GitHub's among them) read. Like `--trx`, it replaces the file, and it is written on a clean run too (with no
-results). Choose separate paths for reports and inputs. A report path that points to the model, a
-fixture or another report requested in the same command is refused before any report is written.
+results). Choose separate paths for reports and inputs. Before writing any report, sm checks for conflicts
+with other reports, model files, PBIP project and report links, fixtures and local BPA rules, including
+rules discovered through configuration or model annotations. Test runs protect suites, external queries,
+expected data and snapshots even with `--force`. Give new reports names that the loaders will ignore.
+For example, use `issues.sarif` in a model folder and `results.trx` in a fixture directory. A new
+`tables/issues.tmdl` or fixture `results.json` would become an input on the next run.
 
 - **One run, one result per finding**, in the command's own order (`validate` lists every issue, not just the root
   causes). `level` is `error`, `warning` or `note` (for info). `message` starts with the object's reference.
@@ -92,7 +96,7 @@ jobs:
 
 ## Re-running on save (`--watch`)
 
-`validate`, `lint`, `bpa` and `test run` take `--watch`: run once, then again whenever the model's files change,
+`validate`, `lint`, `bpa` and `test run` take `--watch`. They run once, then again whenever an input changes,
 until Ctrl+C (which exits 0).
 
 ```sh
@@ -100,12 +104,19 @@ sm validate Sales.SemanticModel --watch
 sm bpa model.bim --rules team.json --watch --json | jq -c .summary
 ```
 
-- **What it watches:** the model's files. A `.bim` is that one file; a TMDL folder, `.SemanticModel` folder or
-  `.pbip` project is the semantic model folder (not the report). `bpa` also watches its `--rules` files; `test run`
-  also watches its suite files (or the default `.sm-tests` folders) and its `--data` folder.
-- **What it ignores:** files outside those, hidden folders (`.git`, `.pbi`, `.vs`), editors' temporary and backup
-  files (`*~`, `.#*`, `*.swp`, `*.tmp`, `4913`, JetBrains `___jb_` files...), and the command's own outputs
-  (`--trx`, `--junit`).
+- **Model files** include the `.bim` file or the model files in a TMDL or `database.json` folder. For PBIP
+  projects, the watch follows the `.pbip` and `definition.pbir` links to the semantic model. Editing the report
+  layout alone does not trigger a run.
+- **BPA** also watches local rule files named in model annotations, the enabled user and project configuration,
+  `SM_BPA_RULES`, `--rules` and `--vpax`. The watch does not poll URLs.
+- **Test runs** follow explicit suites or the first available default `.sm-tests` directory. A directory is
+  searched recursively for `*.test.yaml`, `*.test.yml` and `*.test.json`. The watch also covers `query_file`,
+  `expect.file`, snapshot files and top-level CSV and JSON files in fixture directories, including `--data`.
+- **Each run refreshes the inputs.** You can repair missing files, add a nearer configuration or change a suite's
+  references without restarting the command.
+- **Ignored changes** include hidden model caches (`.git`, `.pbi`, `.vs`), editor backups and temporary files
+  (`*~`, `.#*`, `*.swp`, `*.tmp`, `4913`, JetBrains `___jb_` files), and the command's own reports
+  (`--sarif`, `--trx`, `--junit`). Explicit inputs such as `.semctl/bpa.json` still count.
 - **When it runs:** 300 ms after the last change of a burst, so an editor's save-rename, or a tool rewriting a
   whole folder, is one run. A change during a run means one more run after it.
 - **How it notices:** a file system watcher, and, as a safety net for file systems that don't report changes
@@ -116,5 +127,5 @@ sm bpa model.bim --rules team.json --watch --json | jq -c .summary
   annotations still go to stderr).
 - **Errors:** a usage error, or a model path that isn't there, stops it at once with the usual exit code. A model
   that fails to load once it's running (a file saved half-way) is reported, and the watch goes on.
-- Not for server models (`xmla:`), and not with `lint --fix --save` / `--save-to`, which would change the files it
-  watches.
+- **Restrictions** apply to server models (`xmla:`), which have no local files to watch. For `lint --fix` and
+  `bpa --fix`, watch mode supports dry runs only. Saving with `--save` or `--save-to` can change watched files.

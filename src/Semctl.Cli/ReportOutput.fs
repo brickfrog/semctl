@@ -1,4 +1,4 @@
-/// Output shared by SARIF, TRX and JUnit. Validate every destination before writing the first.
+/// Protect command inputs from report, export and log destinations before writing anything.
 module Semctl.Cli.ReportOutput
 
 open System
@@ -6,100 +6,63 @@ open System.Collections.Generic
 open System.IO
 open Semctl
 
-/// Resolve aliases in the directory path as well as the final file name.
-let private canonical path =
-    let mutable links = 0
+let private protectInput protect destinations =
+    function
+    | LocalInput.File path -> protect path
+    | LocalInput.Directory(directory, kind) ->
+        protect directory
+        // Check existing files too: an input may be a symlink to the requested output.
+        // Suite discovery already registers each suite individually, including invalid suites.
+        if kind <> InputDirectory.Suites && Directory.Exists directory then
+            kind.Files directory |> Seq.iter protect
 
-    let rec resolve (name: string) =
-        let root = Path.GetPathRoot name
+        for path in destinations do
+            match InputPath.relativeDestination directory path with
+            | Some relative when kind.Matches relative -> protect path
+            | _ -> ()
 
-        let parts =
-            name.Substring(root.Length).Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries)
-
-        let follow (parent: string) (part: string) =
-            let current = Path.Combine(parent, part)
-
-            let info: FileSystemInfo =
-                if Directory.Exists current then
-                    DirectoryInfo current
-                else
-                    FileInfo current
-
-            match (if info.Exists then info.ResolveLinkTarget(false) else null) with
-            | null -> current
-            | target ->
-                // A target can itself have linked parents, e.g. /var on macOS.
-                links <- links + 1
-
-                if links > 40 then
-                    raise (IOException($"too many symbolic links in {path}"))
-
-                resolve target.FullName
-
-        Array.fold follow root parts
-
-    resolve (Path.GetFullPath path)
-
-let private modelFiles model =
-    seq {
-        if not (XmlaAddress.isRemote model) then
-            yield model
-
-            match ModelSource.resolve model with
-            | Error _ -> ()
-            | Ok source ->
-                yield! ModelIO.managedFiles source
-
-                match source.SemanticModelFolder with
-                | Some folder ->
-                    yield Path.Combine(folder, Pbip.pbismFileName)
-                    yield Path.Combine(folder, Pbip.platformFileName)
-                | None -> ()
-    }
-
-let private inputFiles path =
-    seq {
-        if Directory.Exists path then
-            for file in Directory.EnumerateFiles path do
-                match (Path.GetExtension file).ToLowerInvariant() with
-                | ".csv"
-                | ".json" -> yield file
-                | _ -> ()
-        else
-            yield path
-    }
-
-let check models inputs (outputs: string option list) : Result<unit, SemctlError> =
-    match List.choose id outputs with
+/// Snapshot recording determines its destinations only after the suites have been read.
+let checkDestinations (inputs: CommandInputs) destinations : Result<unit, SemctlError> =
+    match destinations with
     | [] -> Ok()
     | first :: _ as paths ->
         try
             let seen = HashSet<string>(StringComparer.OrdinalIgnoreCase)
 
-            let protectedFiles =
-                seq {
-                    for model in models do
-                        yield! modelFiles model
+            let protect file =
+                seen.Add(InputPath.canonical file) |> ignore
 
-                    for input in inputs do
-                        yield! inputFiles input
-                }
+            inputs.ModelPaths |> Seq.iter protect
+            inputs.Local |> Set.iter (protectInput protect paths)
 
-            for file in protectedFiles do
-                seen.Add(canonical file) |> ignore
-
-            match paths |> List.tryFind (fun path -> not (seen.Add(canonical path))) with
+            match paths |> List.tryFind (fun path -> not (seen.Add(InputPath.canonical path))) with
             | Some path ->
-                Error(SaveFailed(path, "a report destination must be distinct from every input and other report"))
+                Error(SaveFailed(path, "an output must be distinct from model files, inputs and other outputs"))
             | None -> Ok()
         with e ->
             Error(SaveFailed(first, e.Message))
 
-/// Replace the directory entry so a report never truncates another name for the same file (hard links).
-let write (path: string) (render: Stream -> unit) =
+let checkInputs (inputs: CommandInputs) = checkDestinations inputs inputs.Outputs
+
+/// Commands with only explicit inputs can use the same checks without collecting paths as they load.
+let check models paths outputs =
+    let inputs = CommandInputs(models, outputs)
+
+    for path in paths do
+        if Directory.Exists path then
+            inputs.Fixtures path
+        else
+            inputs.File path
+
+    checkInputs inputs
+
+/// Replace the directory entry so an output never truncates another name for the same file (hard links).
+let private writeFile overwrite (path: string) (render: Stream -> unit) =
     try
         let full = Path.GetFullPath path
-        let temp = Path.Combine(Path.GetDirectoryName full, Path.GetRandomFileName())
+        // Watch ignores .tmp files, including the old path in the final rename event.
+        let temp =
+            Path.Combine(Path.GetDirectoryName full, Path.GetRandomFileName() + ".tmp")
 
         let stream =
             new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None)
@@ -109,7 +72,7 @@ let write (path: string) (render: Stream -> unit) =
                 use output = stream
                 render output
 
-            File.Move(temp, full, true)
+            File.Move(temp, full, overwrite)
             Ok()
         with _ ->
             File.Delete temp
@@ -117,5 +80,17 @@ let write (path: string) (render: Stream -> unit) =
     with e ->
         Error(SaveFailed(path, e.Message))
 
-let text path (body: string) =
-    write path (fun stream -> stream.Write(Text.Encoding.UTF8.GetBytes body))
+let write path render = writeFile true path render
+
+let private writeText overwrite path (body: string) =
+    writeFile overwrite path (fun stream -> stream.Write(Text.Encoding.UTF8.GetBytes body))
+
+let text path body = writeText true path body
+
+/// --force permits replacing an earlier export, while the source model stays protected.
+let exportText model force path body =
+    if File.Exists path && not force then
+        Error(DestinationNotEmpty(Path.GetFullPath path))
+    else
+        check [ model ] [] [ Some path ]
+        |> Result.bind (fun () -> writeText force path body)

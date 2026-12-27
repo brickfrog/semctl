@@ -894,7 +894,7 @@ let private applyChanges (s: Session) (args: JsonObject) =
 
         let! applied, resolved = SaveGate.applyResolving work edit
         let files = batch.Edits
-        Staging.StagedModel.stage s.Model work applied.Changes files
+        Staging.StagedModel.stageWithoutUndo s.Model work applied.Changes files
         s.Prepared <- None
         let sinceLoad = Session.introducedSinceLoad s
         let o = Changes.changesJson "apply_changes" applied.Changes

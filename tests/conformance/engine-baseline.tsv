@@ -25,7 +25,6 @@ calculate/boolean-filter-with-measure-is-an-error	not-supported
 conditional/not-blank-is-true	not-supported
 conditional/switch-compares-strictly-blank-is-not-zero	not-supported
 conversion/text-with-thousands-separator-plus-number	not-supported
-date-functions/hour-minute-second-parts	error
 date-functions/int-of-date-difference	not-supported
 date-functions/int-of-datetime-is-day-serial	not-supported
 define/query-measures-reference-later-definitions	fail

@@ -603,6 +603,51 @@ let tests =
         ]
 
         testList "writes" [
+            testCase "MCP retains staged edits without accumulating interactive undo snapshots"
+            <| fun () ->
+                use t = project ()
+
+                let ctx: Common.Ctx = {
+                    In = TextReader.Null
+                    Out = TextWriter.Null
+                    Err = TextWriter.Null
+                    Json = false
+                    GetEnv = fun _ -> None
+                    Connector = XmlaFakes.NoConnections()
+                }
+
+                let staged =
+                    match Staging.StagedModel.load ctx t.Path with
+                    | Ok model -> model
+                    | Error e -> failtest (SemctlError.message e)
+
+                let session =
+                    Mcp.Server.Session.create ctx staged {
+                        Grants = Set.singleton Mcp.Server.Grant.MetadataWrite
+                        Save = false
+                        Data = Mcp.Server.DataSource.NoData
+                        Audit = None
+                    }
+
+                let edit i =
+                    let op =
+                        dict [
+                            "op", box "set"
+                            "object", box "[Total]"
+                            "properties", box (dict [ "description", $"edit {i}" ])
+                        ]
+
+                    callTool i "apply_changes" (dict [ "operations", [| op |] ])
+
+                use input =
+                    new StringReader(String.concat "\n" [ initialize; initialized; edit 1; edit 2 ])
+
+                use output = new StringWriter()
+                Mcp.Server.serve session input output
+                Expect.equal session.Unsaved 2 (output.ToString())
+                Expect.equal session.Db.Model.Tables.["Sales"].Measures.["Total"].Description "edit 2" "latest edit"
+                Expect.equal (Staging.StagedModel.undoDepth staged) 0 "no unreachable undo history"
+
             testCase "a batch: changes, the errors it introduced and resolved; later reads see it"
             <| fun () ->
                 use t = project ()

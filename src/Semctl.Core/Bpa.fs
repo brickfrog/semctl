@@ -666,11 +666,15 @@ module RuleConfig =
             | Some dirs -> dirs
             | None -> modelFolders source |> List.distinct
 
-    /// The nearest project config file, if any.
-    let projectFileFor (source: ModelSource) : string option =
+    let internal projectFileForWith onFile (source: ModelSource) : string option =
         searchFolders source
         |> List.map (fun d -> Path.Combine(d, projectFile))
-        |> List.tryFind File.Exists
+        |> List.tryFind (fun path ->
+            onFile path
+            File.Exists path)
+
+    /// The nearest project config file, if any.
+    let projectFileFor source = projectFileForWith ignore source
 
     /// Paths in SM_BPA_RULES, relative ones against the current directory.
     let envFiles (env: RuleEnvironment) : string list =
@@ -707,10 +711,20 @@ let refuseUrl (u: Uri) : string option =
 ///   5. --rules files, in order
 /// Files the user names (layers 3-5) must be valid; problems with the model's own references are
 /// warnings, so a model can always be analyzed.
-let collectRules (source: ModelSource) (db: TomDatabase) (opts: RuleOptions) : Result<CollectedRules, SemctlError> =
+/// Report local paths as they are considered, including missing higher-priority candidates.
+let collectRulesWith
+    (onFile: string -> unit)
+    (source: ModelSource)
+    (db: TomDatabase)
+    (opts: RuleOptions)
+    : Result<CollectedRules, SemctlError> =
     let warnings = List<string>()
     let notes = List<string>()
     let fetched = List<string>()
+
+    let exists path =
+        onFile path
+        File.Exists path
 
     let loadAll (as': string -> RuleSource) (paths: string list) =
         paths
@@ -759,7 +773,7 @@ let collectRules (source: ModelSource) (db: TomDatabase) (opts: RuleOptions) : R
                             else
                                 baseFolders source |> List.map (fun b -> Path.Combine(b, entry))
 
-                        match candidates |> List.tryFind File.Exists with
+                        match candidates |> List.tryFind exists with
                         | None ->
                             warnings.Add $"external rule file {entry} not found"
                             []
@@ -789,11 +803,8 @@ let collectRules (source: ModelSource) (db: TomDatabase) (opts: RuleOptions) : R
     let configPaths =
         if opts.Config then
             [
-                yield!
-                    RuleConfig.userFile opts.Environment
-                    |> Option.filter File.Exists
-                    |> Option.toList
-                yield! RuleConfig.projectFileFor source |> Option.toList
+                yield! RuleConfig.userFile opts.Environment |> Option.filter exists |> Option.toList
+                yield! RuleConfig.projectFileForWith onFile source |> Option.toList
             ]
             |> List.distinct
         else
@@ -804,6 +815,10 @@ let collectRules (source: ModelSource) (db: TomDatabase) (opts: RuleOptions) : R
             RuleConfig.envFiles opts.Environment
         else
             []
+
+    // Even if an earlier layer fails, a watch can still follow every explicitly named file.
+    envPaths |> List.iter onFile
+    opts.Files |> List.iter onFile
 
     loadAll ConfigFile configPaths
     |> Result.bind (fun config ->
@@ -820,3 +835,5 @@ let collectRules (source: ModelSource) (db: TomDatabase) (opts: RuleOptions) : R
                     Notes = List.ofSeq notes
                     Fetched = List.ofSeq fetched
                 })))
+
+let collectRules source db opts = collectRulesWith ignore source db opts

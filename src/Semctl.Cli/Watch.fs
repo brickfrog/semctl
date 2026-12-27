@@ -23,15 +23,14 @@ open Semctl.Cli.Output
 
 /// The --watch option's help, shared by the commands that take it.
 let usage =
-    "run again whenever the model's files change, until Ctrl+C (exit 0); with --json, one JSON document per run."
+    "run again whenever an input file changes, until Ctrl+C (exit 0); with --json, one JSON document per run."
 
 // ---- What to watch ----------------------------------------------------------------------------
 
-/// The files a command reads: whole folders (recursively) and single files, less its outputs.
+/// Filesystem subscriptions for a set of discovered inputs.
 type Scope = {
-    Folders: string list
+    Folders: (string * InputDirectory) list
     Files: string list
-    /// Files the command writes (--trx, --junit): changing them must not trigger a run.
     Exclude: string list
 }
 
@@ -43,7 +42,7 @@ let private comparison =
         StringComparison.Ordinal
 
 let private full (path: string) =
-    Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+    Path.TrimEndingDirectorySeparator(Path.GetFullPath path)
 
 module Scope =
     let empty = {
@@ -52,46 +51,56 @@ module Scope =
         Exclude = []
     }
 
-    /// A model's files: the .bim file, or the whole TMDL / PBIP semantic model folder.
-    let ofSource (source: ModelSource) =
-        match source.Format, source.SemanticModelFolder with
-        | Bim, _ -> {
-            empty with
-                Files = [ full source.Path ]
-          }
-        | _, Some folder -> { empty with Folders = [ full folder ] }
-        | _, None -> {
-            empty with
-                Folders = [ full source.Path ]
-          }
+    let ofLocal (inputs: Set<LocalInput>) outputs =
+        let folders, files =
+            (([], []), inputs)
+            ||> Set.fold (fun (folders, files) input ->
+                match input with
+                | LocalInput.File path -> folders, path :: files
+                | LocalInput.Directory(path, kind) -> (path, kind) :: folders, files)
 
-    /// The model's files, or why the path is not a local model.
-    let ofModel (model: string) =
-        ModelSource.resolve model |> Result.map ofSource
+        // Watchers report names under each watched root, including symlink aliases.
+        let excluded = [
+            for path in outputs do
+                yield full path
 
-    /// Add a path: a folder is watched as a whole, anything else as a file (it may not exist yet).
-    let add (path: string) (scope: Scope) =
-        let p = full path
+                for folder, _ in folders do
+                    match InputPath.relativeDestination folder path with
+                    | Some relative -> yield Path.Combine(folder, relative)
+                    | None -> ()
+        ]
 
-        if Directory.Exists p then
-            {
-                scope with
-                    Folders = scope.Folders @ [ p ]
-            }
+        {
+            Folders = folders
+            Files = files
+            Exclude = List.distinct excluded
+        }
+
+    let ofInputs (inputs: CommandInputs) = ofLocal inputs.Local inputs.Outputs
+
+    /// The model's files and the project links used to locate it.
+    let resolve model (inputs: CommandInputs) =
+        if XmlaAddress.isRemote model then
+            Error(RemoteSourceUnsupported(model, "--watch watches model files, so it needs a model on disk"))
         else
-            {
-                scope with
-                    Files = scope.Files @ [ p ]
-            }
+            inputs.Resolve model |> Result.map (fun _ -> ofInputs inputs)
 
-    let exclude (path: string) (scope: Scope) = {
-        scope with
-            Exclude = scope.Exclude @ [ full path ]
-    }
+    let ofModel model =
+        resolve model (CommandInputs([ model ], []))
 
-    /// What it watches, for the status line.
+    /// Keep large suites and their snapshot paths from filling the terminal after every run.
     let describe (scope: Scope) =
-        scope.Folders @ scope.Files |> List.distinct |> String.concat ", "
+        let paths =
+            List.map fst scope.Folders @ (scope.Files |> List.filter File.Exists)
+            |> List.distinct
+
+        let paths = if paths.IsEmpty then scope.Files else paths
+        let names = paths |> List.truncate 6 |> String.concat ", "
+
+        if paths.Length <= 6 then
+            names
+        else
+            $"{names} and {paths.Length - 6} more"
 
 /// Editors' and tools' temporary and backup files (vim, emacs, JetBrains, VS Code, Office, Kate).
 let isTemporary (name: string) =
@@ -107,27 +116,42 @@ let isTemporary (name: string) =
        |> List.exists lower.EndsWith
 
 let private under (folder: string) (path: string) =
-    path.StartsWith(folder + string Path.DirectorySeparatorChar, comparison)
-    || (Path.AltDirectorySeparatorChar <> Path.DirectorySeparatorChar
-        && path.StartsWith(folder + string Path.AltDirectorySeparatorChar, comparison))
+    let prefix =
+        if Path.EndsInDirectorySeparator folder then
+            folder
+        else
+            folder + string Path.DirectorySeparatorChar
 
-/// Does a change to this path concern the command? It must be one of the files, or inside one of
-/// the folders without passing through a hidden folder (.git, .pbi, ...), and not a temporary file
-/// or one of the command's outputs.
+    path.StartsWith(prefix, comparison)
+
+let private ignored (scope: Scope) (path: string) =
+    isTemporary (Path.GetFileName path)
+    || scope.Exclude
+       |> List.exists (fun output -> String.Equals(output, path, comparison))
+
+// Keep hidden caches out of model scans. Explicitly discovered files (e.g. .semctl/bpa.json)
+// and suites have their own discovery rules, even when they live under a hidden directory.
+let private visible kind (relative: string) =
+    match kind with
+    | InputDirectory.Model _ ->
+        relative.Split([| Path.DirectorySeparatorChar; Path.AltDirectorySeparatorChar |])
+        |> Array.forall (fun segment -> not (segment.StartsWith "."))
+    | _ -> true
+
+/// A change to a declared file, a directory itself, or a file the loader discovers in it.
 let concerns (scope: Scope) (path: string) =
     let p = full path
     let same (a: string) = String.Equals(a, p, comparison)
 
-    if isTemporary (Path.GetFileName p) || scope.Exclude |> List.exists same then
-        false
-    elif scope.Files |> List.exists same then
-        true
-    else
-        scope.Folders
-        |> List.exists (fun folder ->
-            under folder p
-            && p.Substring(folder.Length + 1).Split([| Path.DirectorySeparatorChar; Path.AltDirectorySeparatorChar |])
-               |> Array.forall (fun segment -> not (segment.StartsWith ".")))
+    let inFolder (folder, kind: InputDirectory) =
+        if under folder p then
+            let relative = Path.GetRelativePath(folder, p)
+            kind.Matches relative && visible kind relative
+        else
+            same folder
+
+    not (ignored scope p)
+    && (scope.Files |> List.exists same || scope.Folders |> List.exists inFolder)
 
 // ---- Change signals ---------------------------------------------------------------------------
 
@@ -170,21 +194,30 @@ let snapshot (scope: Scope) : Map<string, int64 * DateTime> =
 
             if info.Exists then
                 Some(file, (info.Length, info.LastWriteTimeUtc))
+            elif Directory.Exists file then
+                // Presence, not the directory timestamp: writing a report changes that too.
+                Some(file, (-1L, DateTime.MinValue))
             else
                 None
         with _ ->
             None
 
-    let inFolders =
-        scope.Folders
-        |> Seq.collect (fun folder ->
-            try
-                Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories) |> Seq.toList
-            with _ -> [])
+    let files directory (kind: InputDirectory) =
+        try
+            kind.Files directory
+            |> Seq.filter (fun path -> visible kind (Path.GetRelativePath(directory, path)))
+            |> Seq.toList
+        with _ -> []
 
-    Seq.append inFolders scope.Files
-    |> Seq.map full
-    |> Seq.filter (concerns scope)
+    seq {
+        yield! scope.Files
+
+        for folder, kind in scope.Folders do
+            yield folder
+            yield! files folder kind
+    }
+    |> Seq.distinct
+    |> Seq.filter (ignored scope >> not)
     |> Seq.choose entry
     |> Map.ofSeq
 
@@ -194,23 +227,20 @@ type Poller(scope: Scope, interval: TimeSpan, changes: Changes) =
     let mutable baseline = snapshot scope
     let stop = new CancellationTokenSource()
 
+    let check () =
+        lock gate (fun () ->
+            let now = snapshot scope
+
+            if now <> baseline then
+                baseline <- now
+                changes.Notify())
+
     let loop =
         task {
             try
                 while not stop.IsCancellationRequested do
                     do! Task.Delay(interval, stop.Token)
-                    let now = snapshot scope
-
-                    let changed =
-                        lock gate (fun () ->
-                            if now <> baseline then
-                                baseline <- now
-                                true
-                            else
-                                false)
-
-                    if changed then
-                        changes.Notify()
+                    check ()
             with :? OperationCanceledException ->
                 ()
         }
@@ -218,8 +248,10 @@ type Poller(scope: Scope, interval: TimeSpan, changes: Changes) =
     /// Take the files as they are now as the baseline (at the start of a run, so a change already
     /// reported by the watcher isn't reported again).
     member _.Rebase() =
-        let now = snapshot scope
-        lock gate (fun () -> baseline <- now)
+        lock gate (fun () -> baseline <- snapshot scope)
+
+    /// Don't discard changes that arrived since the last tick when replacing this scope.
+    member _.Check() = check ()
 
     interface IDisposable with
         member _.Dispose() =
@@ -254,7 +286,11 @@ let private watchers (scope: Scope) (changes: Changes) (onError: string -> unit)
                     ||| NotifyFilters.CreationTime
 
                 w.InternalBufferSize <- 64 * 1024
-                w.Changed.Add(fun e -> notifyIf e.FullPath)
+                // A report written inside a watched folder can update the folder's timestamp.
+                w.Changed.Add(fun e ->
+                    if not (Directory.Exists e.FullPath) then
+                        notifyIf e.FullPath)
+
                 w.Created.Add(fun e -> notifyIf e.FullPath)
                 w.Deleted.Add(fun e -> notifyIf e.FullPath)
 
@@ -277,28 +313,26 @@ let private watchers (scope: Scope) (changes: Changes) (onError: string -> unit)
             onError e.Message
             None
 
+    let recursive, direct =
+        scope.Folders |> List.partition (fun (_, kind) -> kind.Recursive)
+
+    let recursive = recursive |> List.map fst |> List.distinct
+
     let fileFolders =
         scope.Files
-        |> List.choose (fun f ->
-            match Path.GetDirectoryName f with
-            | null
-            | "" -> None
-            | d when Directory.Exists d -> Some d
-            | _ -> None)
+        |> List.choose (Path.GetDirectoryName >> Option.ofObj)
+        |> List.append (List.map fst direct)
         |> List.distinct
         // A folder watched recursively already covers these.
-        |> List.filter (fun d ->
-            not (
-                scope.Folders
-                |> List.exists (fun f -> String.Equals(f, d, comparison) || under f d)
-            ))
+        |> List.filter (fun d -> not (recursive |> List.exists (fun f -> String.Equals(f, d, comparison) || under f d)))
 
     [
-        for folder in scope.Folders |> List.distinct do
+        for folder in recursive do
             if Directory.Exists folder then
                 yield! Option.toList (watch folder true)
         for folder in fileFolders do
-            yield! Option.toList (watch folder false)
+            if Directory.Exists folder then
+                yield! Option.toList (watch folder false)
     ]
 
 // ---- Runs -------------------------------------------------------------------------------------
@@ -419,14 +453,14 @@ let private runOnce (options: Options) (ctx: Ctx) (command: Ctx -> Outcome) =
 /// error; later failures (a model saved half-way, say) are reported and the watch goes on.
 /// `onRun` is told each run's exit code (tests wait on it).
 /// `changes` also takes notifications from elsewhere (tests drive the loop through it).
-let runWithChanges
+let private loop
     (changes: Changes)
     (options: Options)
     (token: CancellationToken)
     (onRun: int -> unit)
     (ctx: Ctx)
-    (scope: Scope)
-    (command: Ctx -> Outcome)
+    (initial: Scope)
+    (run: (Scope -> unit) -> Ctx -> Outcome)
     : Outcome =
     let reported = HashSet<string>()
     let errGate = Object()
@@ -438,30 +472,51 @@ let runWithChanges
         if not ctx.Json && lock reported (fun () -> reported.Add message) then
             writeErr $"sm: watch: {message}; polling for changes instead"
 
-    // Watch before the first run, so nothing saved during it is missed.
-    let watching =
-        if options.UseWatcher then
-            watchers scope changes onError
-        else
-            []
+    let subscribe scope =
+        let watching =
+            if options.UseWatcher then
+                watchers scope changes onError
+            else
+                []
 
-    let poller =
-        options.Poll
-        |> Option.map (fun interval -> new Poller(scope, interval, changes))
+        let poller =
+            options.Poll
+            |> Option.map (fun interval -> new Poller(scope, interval, changes))
+
+        let close () =
+            for w in watching do
+                w.Dispose()
+
+            poller |> Option.iter (fun p -> (p :> IDisposable).Dispose())
+
+        scope, poller, close
+
+    let mutable active = subscribe initial
+
+    let replace scope =
+        let previous, poller, close = active
+
+        if scope <> previous then
+            // Start the new subscriptions before dropping the old ones.
+            active <- subscribe scope
+            poller |> Option.iter (fun p -> p.Check())
+            close ()
+
+    let command = run replace
 
     let status () =
         if not ctx.Json then
             let time =
                 DateTime.Now.ToString("HH:mm:ss", Globalization.CultureInfo.InvariantCulture)
 
+            let scope, _, _ = active
             writeErr $"[{time}] watching {Scope.describe scope} (Ctrl+C to stop)"
 
     let rebase () =
+        let _, poller, _ = active
         poller |> Option.iter (fun p -> p.Rebase())
 
     try
-        rebase ()
-
         match runOnce options ctx command with
         | Some(UsageError _ | UsageErrorSuggest _), code -> DoneWith code
         | _, code ->
@@ -492,20 +547,68 @@ let runWithChanges
 
             Done
     finally
-        for w in watching do
-            w.Dispose()
+        let _, _, close = active
+        close ()
 
-        poller |> Option.iter (fun p -> (p :> IDisposable).Dispose())
+let runWithChanges changes options token onRun ctx scope command =
+    loop changes options token onRun ctx scope (fun _ -> command)
 
-let runWith options token onRun ctx scope command =
+/// Run the normal command with fresh discovery on every pass. Reuse the model resolution that
+/// established the first scope. On later failures keep the last model reachable for repairs.
+let runWithInputs options token onRun ctx model outputs (command: Ctx -> CommandInputs -> Outcome) =
     use changes = new Changes()
-    runWithChanges changes options token onRun ctx scope command
+    let mutable previous = Set.empty
+    let added = ResizeArray<Scope * Map<string, int64 * DateTime>>()
+    let destinations = List.choose id outputs
 
-/// `--watch` from the command line: watch until Ctrl+C.
-let run (ctx: Ctx) (scope: Result<Scope, SemctlError>) (command: Ctx -> Outcome) : Outcome =
-    match scope with
+    let observe input =
+        match input with
+        // The initial model folder will be subscribed before the command reads it.
+        | LocalInput.Directory _ when previous.IsEmpty -> ()
+        | _ when previous.Contains input -> ()
+        | _ ->
+            // A newly discovered file can change during the run, before its watcher starts.
+            let scope = Scope.ofLocal (Set.singleton input) destinations
+            added.Add(scope, snapshot scope)
+
+    let fresh () =
+        CommandInputs([ model ], outputs, observe)
+
+    let mutable inputs = fresh ()
+
+    match Scope.resolve model inputs with
     | Error e -> Failed e
-    | Ok scope ->
+    | Ok initial ->
+        previous <- inputs.Local
+
+        let run replace runCtx =
+            try
+                command runCtx inputs
+            finally
+                let local = inputs.Local
+
+                let next =
+                    match inputs.Resolve model with
+                    | Ok _ ->
+                        previous <- local
+                        local
+                    | Error _ -> Set.union previous local
+
+                replace (Scope.ofLocal next inputs.Outputs)
+
+                if added |> Seq.exists (fun (scope, before) -> snapshot scope <> before) then
+                    changes.Notify()
+
+                added.Clear()
+                inputs <- fresh ()
+
+        loop changes options token onRun ctx initial run
+
+/// One entry point for a single run and --watch. Both use the same input and output declarations.
+let command (ctx: Ctx) watch model outputs action =
+    if not watch then
+        action ctx (CommandInputs([ model ], outputs))
+    else
         use cancel = new CancellationTokenSource()
 
         let handler =
@@ -521,7 +624,7 @@ let run (ctx: Ctx) (scope: Result<Scope, SemctlError>) (command: Ctx -> Outcome)
                 && Object.ReferenceEquals(ctx.Out, Console.Out)
                 && not Console.IsOutputRedirected
 
-            runWith
+            runWithInputs
                 {
                     Options.defaults with
                         Clear = toTerminal
@@ -529,14 +632,10 @@ let run (ctx: Ctx) (scope: Result<Scope, SemctlError>) (command: Ctx -> Outcome)
                 cancel.Token
                 ignore
                 ctx
-                scope
-                command
+                model
+                outputs
+                action
         finally
             Console.CancelKeyPress.RemoveHandler handler
 
-/// The scope for a model argument: its files, or a usage error for a server model.
-let modelScope (model: string) : Result<Scope, SemctlError> =
-    if XmlaAddress.isRemote model then
-        Error(RemoteSourceUnsupported(model, "--watch watches model files, so it needs a model on disk"))
-    else
-        Scope.ofModel model
+let modelScope model = Scope.ofModel model

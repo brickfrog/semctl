@@ -655,10 +655,6 @@ let private fixtureOf (cliData: string option) (suite: TestSuiteFile) (t: TestCa
 
     directory, t.Tables
 
-let private isDataFile (path: string) =
-    let extension = Path.GetExtension(path).ToLowerInvariant()
-    extension = ".csv" || extension = ".json"
-
 /// Load a fixture directory with inline tables on top, through the same loader and checks as a
 /// plain directory: the directory's files (but those of tables given inline) and one JSON file
 /// per inline table are put in a temporary directory, which is loaded and deleted.
@@ -705,7 +701,7 @@ let private loadFixture
                             let stem = Path.GetFileNameWithoutExtension file
 
                             if
-                                isDataFile file
+                                Fixture.isDataFile file
                                 && not (tables |> List.exists (fun t -> FixtureName.matches t.Table stem))
                             then
                                 File.Copy(file, Path.Combine(temp, Path.GetFileName file))
@@ -959,13 +955,14 @@ let private execute
 
 /// The outcome of a query that failed with an error of its own.
 let private judgeError (t: TestCase) (e: SemctlError) : TestOutcome =
+    // A refusal requires an explicit code. Any message constraint still applies.
+    let expectsRefusal =
+        t.Expect.Error
+        |> Option.bind _.Code
+        |> Option.exists (fun code -> String.Equals(code, "not-supported", StringComparison.OrdinalIgnoreCase))
+
     match t.Expect.Error, e with
-    // A refusal is only what a test expects when it says so.
-    | Some { Code = Some code }, DaxNotSupported _ when
-        String.Equals(code, "not-supported", StringComparison.OrdinalIgnoreCase)
-        ->
-        TestOutcome.Passed
-    | _, DaxNotSupported _ -> TestOutcome.Unsupported(SemctlError.message e)
+    | _, DaxNotSupported _ when not expectsRefusal -> TestOutcome.Unsupported(SemctlError.message e)
     | Some wanted, _ ->
         match matchesError wanted e with
         | None -> TestOutcome.Passed

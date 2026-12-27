@@ -415,7 +415,7 @@ let private fixEffect (unfixable: int) (result: BpaFix.FixResult) : Semctl.Mutat
             ]
     }
 
-let private analyze (ctx: Ctx) (args: ParseResults<Args>) (modelPath: string) =
+let private analyze (args: ParseResults<Args>) modelPath trxPath sarifPath (ctx: Ctx) (inputs: CommandInputs) =
     let started = DateTime.Now
     let clock = Diagnostics.Stopwatch.StartNew()
     let categories = parseList (args.GetResults Args.Category) |> Set.ofList
@@ -504,8 +504,8 @@ let private analyze (ctx: Ctx) (args: ParseResults<Args>) (modelPath: string) =
         with
         | Error message -> UsageError message
         | Ok mopts ->
-            Mutation.runWith ctx "bpa" mopts modelPath (fun source db ->
-                Bpa.collectRules source db opts
+            Mutation.runWithResolver inputs.Resolve ctx "bpa" mopts modelPath (fun source db ->
+                Bpa.collectRulesWith inputs.File source db opts
                 |> Result.bind (fun collected ->
                     BpaRulesCommand.reportCollected ctx "bpa" collected
                     let rules = collected.Effective |> List.filter selected
@@ -537,6 +537,8 @@ let private analyze (ctx: Ctx) (args: ParseResults<Args>) (modelPath: string) =
             match args.TryGetResult Args.Vpax with
             | None -> Ok(source, db)
             | Some vpax ->
+                inputs.File vpax
+
                 VertipaqVpax.read vpax
                 |> Result.map (fun imported ->
                     let applied = Vertipaq.Annotations.apply [] imported.Stats db
@@ -552,10 +554,11 @@ let private analyze (ctx: Ctx) (args: ParseResults<Args>) (modelPath: string) =
                     source, db)
 
         match
-            Source.load ctx modelPath
+            Source.loadWith inputs.Resolve ctx modelPath
             |> Result.bind withStats
             |> Result.bind (fun (source, db) ->
-                Bpa.collectRules source db opts |> Result.map (fun x -> (source, db), x))
+                Bpa.collectRulesWith inputs.File source db opts
+                |> Result.map (fun x -> (source, db), x))
         with
         | Error e -> Failed e
         | Ok((source, db), collected) ->
@@ -580,13 +583,8 @@ let private analyze (ctx: Ctx) (args: ParseResults<Args>) (modelPath: string) =
                             Ignored = r.Ignored |> List.filter inPaths
                     })
 
-                let trxPath, sarifPath = args.TryGetResult Args.Trx, args.TryGetResult Args.Sarif
-
-                let inputs =
-                    args.GetResults Args.Rules @ Option.toList (args.TryGetResult Args.Vpax)
-
                 let written =
-                    ReportOutput.check [ modelPath ] inputs [ trxPath; sarifPath ]
+                    ReportOutput.checkInputs inputs
                     |> Result.bind (fun () ->
                         match trxPath with
                         | None -> Ok()
@@ -620,11 +618,19 @@ let private analyze (ctx: Ctx) (args: ParseResults<Args>) (modelPath: string) =
                         Done
 
 let run (ctx: Ctx) (args: ParseResults<Args>) =
+    let watch = args.Contains Args.Watch
+
     match args.TryGetResult Args.Rules_Cmd, args.GetResults Args.Model with
+    | Some _, _ when watch -> UsageError "--watch is for `sm bpa <model>`, not `sm bpa rules`"
+    | None, _ when watch && (args.Contains Args.Save || args.Contains Args.Save_To) ->
+        UsageError "--watch doesn't combine with --save or --save-to: each run would change the files it watches"
     | Some sub, [] when args.GetAllResults().Length = 1 -> BpaRulesCommand.run ctx sub
     | Some _, _ ->
         UsageError
             "`sm bpa rules` takes its own options after the subcommand, e.g. `sm bpa rules list <model> --rules x.json`"
     | None, [] -> UsageError(args.Parser.PrintUsage(message = "missing the model path"))
-    | None, [ modelPath ] -> analyze ctx args modelPath
+    | None, [ model ] ->
+        let trx = args.TryGetResult Args.Trx
+        let sarif = args.TryGetResult Args.Sarif
+        Watch.command ctx watch model [ trx; sarif ] (analyze args model trx sarif)
     | None, _ -> UsageError "bpa takes one model path"
